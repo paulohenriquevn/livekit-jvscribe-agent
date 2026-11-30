@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jvscribe + LiveKit</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --line: #2a313c; --text: #e6edf3; --muted: #8b949e;
+    --local: #3fb950; --cloud: #58a6ff; --llm: #d29922; --tts: #bc8cff; --turn: #6e7681;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 16px 24px; border-bottom: 1px solid var(--line);
+  }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  header p { margin: 0; color: var(--muted); flex: 1; min-width: 240px; }
+  button {
+    font: inherit; font-weight: 600; color: #0d1117; background: var(--local);
+    border: 0; border-radius: 8px; padding: 10px 18px; cursor: pointer;
+  }
+  button.stop { background: #f85149; color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { color: var(--muted); font-size: 13px; }
+  main {
+    display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 16px;
+    padding: 16px 24px; max-width: 1400px; margin: 0 auto;
+  }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; padding: 16px; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  h2 { font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 0 0 12px; }
+  .live { min-height: 3em; font-size: 20px; }
+  .live .tentative { color: var(--muted); }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); }
+  .pair:first-child { border-top: 0; }
+  .tag { font-size: 12px; font-weight: 600; }
+  .tag.local { color: var(--local); } .tag.cloud { color: var(--cloud); }
+  .meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .turn { padding: 12px 0; border-top: 1px solid var(--line); }
+  .turn:first-child { border-top: 0; }
+  .turn .who { font-size: 12px; color: var(--muted); }
+  .bars { display: grid; grid-template-columns: 150px 1fr 64px; gap: 4px 10px; align-items: center; margin-top: 6px; }
+  .bars span { font-size: 12px; color: var(--muted); }
+  .bars b { font-size: 12px; font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; }
+  .track { height: 8px; background: #21262d; border-radius: 4px; overflow: hidden; }
+  .fill { height: 100%; border-radius: 4px; }
+  .empty { color: var(--muted); }
+  footer { padding: 0 24px 24px; color: var(--muted); font-size: 12px; max-width: 1400px; margin: 0 auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>jvscribe + LiveKit</h1>
+  <p>Agente de voz em português. O reconhecimento de fala roda na CPU desta máquina, sem enviar o áudio para a nuvem.</p>
+  <span id="status">desconectado</span>
+  <button id="toggle">Conversar</button>
+</header>
+<main>
+  <div style="display:grid; gap:16px; align-content:start">
+    <section>
+      <h2>Ouvindo agora (jvscribe, CPU local)</h2>
+      <div class="live" id="live"><span class="empty">Clique em Conversar e fale.</span></div>
+    </section>
+    <section>
+      <h2>Mesmo áudio, dois reconhecedores</h2>
+      <div id="pairs"><div class="empty">A comparação aparece depois da primeira frase.</div></div>
+    </section>
+  </div>
+  <section>
+    <h2>Latência de cada turno</h2>
+    <div id="turns"><div class="empty">Cada turno mostra quanto tempo cada etapa levou.</div></div>
+  </section>
+</main>
+<footer id="models"></footer>
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js"></script>
+<script>
+const { Room, RoomEvent, Track } = LivekitClient;
+const PANEL_TOPIC = "jvscribe-panel";
+const BAR_SCALE_SECONDS = 2.0;
+const el = (id) => document.getElementById(id);
+const seconds = (value) => (value == null ? "n/d" : value.toFixed(2).replace(".", ",") + " s");
+
+function node(tag, className, text) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text != null) element.textContent = text;
+  return element;
+}
+
+function clearPlaceholder(container) {
+  const placeholder = container.querySelector(":scope > .empty");
+  if (placeholder) placeholder.remove();
+}
+
+let room = null;
+const openPairs = [];
+
+function showTranscript(message) {
+  if (message.source === "jvscribe" && !message.final) {
+    el("live").replaceChildren(node("span", "tentative", message.text));
+    return;
+  }
+  if (message.source === "jvscribe") {
+    el("live").replaceChildren(node("span", null, message.text));
+    clearPlaceholder(el("pairs"));
+    const pair = node("div", "pair");
+    const local = node("div");
+    local.append(node("div", "tag local", "jvscribe, CPU local"), node("div", null, message.text));
+    if (message.real_time_factor) {
+      const speed = (1 / message.real_time_factor).toFixed(1).replace(".", ",");
+      local.append(node("div", "meta",
+        `${seconds(message.audio_seconds)} de áudio decodificados em ${seconds(message.decode_seconds)} (${speed}x tempo real)`));
+    }
+    const cloud = node("div");
+    cloud.append(node("div", "tag cloud", "OpenAI, nuvem"), node("div", "empty", "aguardando…"));
+    pair.append(local, cloud);
+    el("pairs").prepend(pair);
+    openPairs.push({ cloud, at: message.at });
+    return;
+  }
+  const open = openPairs.shift();
+  if (!open) return;
+  const difference = message.at - open.at;
+  const order = difference >= 0 ? "depois do jvscribe" : "antes do jvscribe";
+  open.cloud.replaceChildren(
+    node("div", "tag cloud", "OpenAI, nuvem"),
+    node("div", null, message.text),
+    node("div", "meta", `chegou ${seconds(Math.abs(difference))} ${order}`),
+  );
+}
+
+function bar(container, label, value, color) {
+  if (value == null) return;
+  const track = node("div", "track");
+  const fill = node("div", "fill");
+  fill.style.width = Math.min(100, (value / BAR_SCALE_SECONDS) * 100) + "%";
+  fill.style.background = `var(${color})`;
+  track.append(fill);
+  container.append(node("span", null, label), track, node("b", null, seconds(value)));
+}
+
+function showTurn(message) {
+  clearPlaceholder(el("turns"));
+  const turn = node("div", "turn");
+  turn.append(node("div", "who", message.role === "user" ? "Você" : "Agente"), node("div", null, message.text));
+  const bars = node("div", "bars");
+  const metrics = message.metrics;
+  if (message.role === "user") {
+    bar(bars, "Transcrição final", metrics.transcription_delay, "--local");
+    bar(bars, "Fim do turno", metrics.end_of_turn_delay, "--turn");
+  } else {
+    bar(bars, "LLM, primeiro token", metrics.llm_node_ttft, "--llm");
+    bar(bars, "TTS, primeiro áudio", metrics.tts_node_ttfb, "--tts");
+  }
+  if (bars.children.length) turn.append(bars);
+  el("turns").prepend(turn);
+}
+
+function onData(payload, _participant, _kind, topic) {
+  if (topic !== PANEL_TOPIC) return;
+  const message = JSON.parse(new TextDecoder().decode(payload));
+  if (message.type === "transcript") showTranscript(message);
+  else if (message.type === "turn") showTurn(message);
+  else if (message.type === "models") {
+    el("models").textContent = `Reconhecimento local: ${message.local}. Comparação na nuvem: ${message.cloud}. As barras vão até ${BAR_SCALE_SECONDS} s.`;
+  } else if (message.type === "comparison_error") {
+    el("status").textContent = "comparação com a nuvem parou: " + message.error;
+  }
+}
+
+async function connect() {
+  const response = await fetch("/token");
+  if (!response.ok) throw new Error("token: HTTP " + response.status);
+  const { url, token } = await response.json();
+  room = new Room();
+  room.on(RoomEvent.DataReceived, onData);
+  room.on(RoomEvent.TrackSubscribed, (track) => {
+    if (track.kind === Track.Kind.Audio) document.body.append(track.attach());
+  });
+  room.on(RoomEvent.Disconnected, () => setConnected(false));
+  await room.connect(url, token);
+  await room.localParticipant.setMicrophoneEnabled(true);
+  setConnected(true);
+}
+
+function setConnected(connected) {
+  el("status").textContent = connected ? "conectado" : "desconectado";
+  el("toggle").textContent = connected ? "Encerrar" : "Conversar";
+  el("toggle").classList.toggle("stop", connected);
+  el("toggle").disabled = false;
+  if (!connected) room = null;
+}
+
+el("toggle").addEventListener("click", async () => {
+  el("toggle").disabled = true;
+  if (room) { await room.disconnect(); return; }
+  el("status").textContent = "conectando…";
+  try { await connect(); }
+  catch (error) { setConnected(false); el("status").textContent = "falhou: " + error.message; }
+});
+</script>
+</body>
+</html>
