@@ -3,6 +3,7 @@ name = "livekit-jvscribe-agent"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "ddgs>=9.16.1",
     "huggingface-hub>=2.5.0",
     "lhotse>=1.33.0",
     "livekit-agents[openai,silero]>=1.9.0",

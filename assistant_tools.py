@@ -1,0 +1,153 @@
+"""What the voice agent can look up: the time, the weather, exchange rates and the web.
+
+Each function returns one short text in Portuguese that the LLM reads to write its spoken
+answer. None of the services needs an API key.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+from datetime import date, datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import aiohttp
+
+USER_AGENT = "livekit-jvscribe-agent"
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=8)
+GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
+FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+EXCHANGE_URL = "https://api.frankfurter.dev/v1/latest"
+SEARCH_RESULTS = 4
+SNIPPET_CHARACTERS = 220
+
+WEEKDAYS = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"]
+MONTHS = [
+    "janeiro", "fevereiro", "março", "abril", "maio", "junho",
+    "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",
+]  # fmt: skip
+
+# WMO weather interpretation codes, as returned by Open-Meteo.
+WEATHER_CODES = {
+    0: "céu limpo", 1: "poucas nuvens", 2: "parcialmente nublado", 3: "nublado",
+    45: "neblina", 48: "neblina com geada",
+    51: "garoa fraca", 53: "garoa", 55: "garoa forte",
+    61: "chuva fraca", 63: "chuva", 65: "chuva forte",
+    71: "neve fraca", 73: "neve", 75: "neve forte",
+    80: "pancadas de chuva fracas", 81: "pancadas de chuva", 82: "pancadas de chuva fortes",
+    95: "trovoadas", 96: "trovoadas com granizo", 99: "trovoadas com granizo forte",
+}  # fmt: skip
+
+CURRENCY_NAMES = {
+    "USD": "dólar", "EUR": "euro", "GBP": "libra", "ARS": "peso argentino", "JPY": "iene",
+    "BRL": "real", "CAD": "dólar canadense", "CHF": "franco suíço", "CNY": "yuan",
+}  # fmt: skip
+
+
+class PlaceNotFoundError(LookupError):
+    """The geocoding service knows no place with that name."""
+
+
+class UnknownCurrencyError(LookupError):
+    """The exchange rate service has no rate for that currency code."""
+
+
+def describe_time(now: datetime) -> str:
+    return (
+        f"Agora são {now:%H:%M} de {WEEKDAYS[now.weekday()]}, "
+        f"{now.day} de {MONTHS[now.month - 1]} de {now.year}."
+    )
+
+
+def current_time(timezone: str) -> str:
+    return describe_time(datetime.now(ZoneInfo(timezone)))
+
+
+def describe_weather(place: dict[str, Any], forecast: dict[str, Any]) -> str:
+    current, daily = forecast["current"], forecast["daily"]
+    sky = WEATHER_CODES.get(current["weather_code"], "tempo instável")
+    region = ", ".join(part for part in (place.get("admin1"), place.get("country")) if part)
+    return (
+        f"{place['name']} ({region}): {round(current['temperature_2m'])} graus, "
+        f"sensação de {round(current['apparent_temperature'])}, {sky}, "
+        f"umidade de {round(current['relative_humidity_2m'])}% e "
+        f"vento de {round(current['wind_speed_10m'])} km/h. "
+        f"Hoje a máxima é {round(daily['temperature_2m_max'][0])}, "
+        f"a mínima é {round(daily['temperature_2m_min'][0])} e "
+        f"a chance de chuva é {round(daily['precipitation_probability_max'][0])}%."
+    )
+
+
+def describe_rate(currency: str, rate: float, quoted_on: str) -> str:
+    name = CURRENCY_NAMES.get(currency, currency)
+    reais = f"{rate:.2f}".replace(".", ",")
+    day = date.fromisoformat(quoted_on)
+    return (
+        f"Um {name} vale {reais} reais, na cotação de referência "
+        f"de {day.day} de {MONTHS[day.month - 1]}."
+    )
+
+
+def describe_results(results: list[dict[str, str]]) -> str:
+    if not results:
+        return "A busca não trouxe resultados."
+    return " ".join(
+        f"{position}. {result['title']}: {result['body'][:SNIPPET_CHARACTERS]}"
+        for position, result in enumerate(results, start=1)
+    )
+
+
+async def _get_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
+    headers = {"User-Agent": USER_AGENT}
+    # IPv4 only: on a host with an IPv6 address and no IPv6 route to the service, the connection
+    # attempt uses up the whole timeout before IPv4 is tried.
+    connector = aiohttp.TCPConnector(family=socket.AF_INET)
+    async with aiohttp.ClientSession(
+        timeout=REQUEST_TIMEOUT, headers=headers, connector=connector
+    ) as session:
+        async with session.get(url, params=params) as response:
+            response.raise_for_status()
+            return await response.json()
+
+
+async def weather(city: str) -> str:
+    """Current conditions and today's range for the best match of `city`."""
+    found = await _get_json(GEOCODING_URL, {"name": city, "count": 1, "language": "pt"})
+    if not found.get("results"):
+        raise PlaceNotFoundError(f"no place named {city!r}")
+    place = found["results"][0]
+    forecast = await _get_json(
+        FORECAST_URL,
+        {
+            "latitude": place["latitude"],
+            "longitude": place["longitude"],
+            "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m,relative_humidity_2m",
+            "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+            "forecast_days": 1,
+            "timezone": "auto",
+        },
+    )
+    return describe_weather(place, forecast)
+
+
+async def exchange_rate(currency: str) -> str:
+    """Reference rate of one unit of `currency` in Brazilian reais."""
+    code = currency.strip().upper()
+    try:
+        quote = await _get_json(EXCHANGE_URL, {"base": code, "symbols": "BRL"})
+    except aiohttp.ClientResponseError as error:
+        if error.status in (404, 422):
+            raise UnknownCurrencyError(f"no exchange rate for currency {code!r}") from error
+        raise
+    return describe_rate(code, quote["rates"]["BRL"], quote["date"])
+
+
+async def search_web(query: str) -> str:
+    """Titles and snippets of the first web results for `query`."""
+    from ddgs import DDGS
+
+    def search() -> list[dict[str, str]]:
+        return DDGS().text(query, region="br-pt", max_results=SEARCH_RESULTS)
+
+    return describe_results(await asyncio.to_thread(search))

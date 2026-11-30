@@ -5,8 +5,11 @@ jvscribe transcribes the user's speech with no network call. `VOICE_STACK` picks
 - `openai` (default): OpenAI answers and speaks, and the same audio also goes to a cloud STT,
   only for the side-by-side comparison shown by the web panel. The agent never reads the
   cloud transcript.
-- `local`: a local OpenAI-compatible LLM server answers and Piper speaks, so no audio or text
-  leaves the machine and there is no cloud comparison.
+- `local`: a local OpenAI-compatible LLM server answers and Piper speaks, so no audio leaves
+  the machine and there is no cloud comparison.
+
+In both stacks the agent can look up the time, the weather, an exchange rate and the web. Those
+lookups are the only network calls of the `local` stack, and they carry the search terms only.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Callable
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable
 from typing import Any
 
 from dotenv import load_dotenv
@@ -28,7 +31,9 @@ from livekit.agents import (
     JobContext,
     JobProcess,
     ModelSettings,
+    ToolError,
     cli,
+    function_tool,
     llm,
     stt,
 )
@@ -36,6 +41,8 @@ from livekit.agents.voice.events import AgentStateChangedEvent, ConversationItem
 from livekit.agents.voice.io import TimedString
 from livekit.plugins import openai, silero
 
+import assistant_tools
+from gemma_tool_text import tool_calls_from_text, tool_history_as_text
 from livekit_jvscribe import JvscribeSTT
 from livekit_piper import PiperTTS
 from livekit_piper.tts import DEFAULT_VOICE
@@ -68,12 +75,27 @@ def voice_stack() -> str:
         )
     return stack
 
+# A 2-billion-parameter model only calls tools reliably when the rule comes first and is
+# categorical: with the tools mentioned in passing, Gemma 4 E2B called the right tool in 5 of 16
+# test questions and made up the rest; with this wording, in 15 of 16.
 INSTRUCTIONS = """\
-Você é uma assistente de voz que conversa em português do Brasil.
-Responda em uma ou duas frases curtas, em tom de conversa, sem listas, sem markdown e sem emoji.
-O que a pessoa fala chega a você por um reconhecedor de fala que erra nomes próprios e palavras
-raras. Quando uma palavra parecer trocada, deduza pelo contexto; se não der, peça para repetir.
+Você é uma assistente de voz em português do Brasil.
+
+Você não sabe a hora, a data, o clima, a cotação de moedas nem fatos atuais. Nunca responda essas
+coisas de memória. Sempre que a pessoa perguntar sobre hora ou data, clima, cotação de moeda,
+notícias, pessoas em cargos, resultados de esporte ou pedir uma pesquisa, chame a ferramenta certa
+imediatamente, sem avisar e sem perguntar nada antes.
+
+Para conversa comum, responda direto, sem ferramenta.
+
+Responda sempre em uma ou duas frases curtas, em tom de conversa, sem listas e sem emoji. Depois
+que o resultado de uma ferramenta chegar, responda usando só o que ele diz.
+
+O texto da pessoa vem de um reconhecedor de fala que erra nomes próprios; deduza pelo contexto.
 """
+
+TIMEZONE = os.environ.get("AGENT_TIMEZONE", "America/Sao_Paulo")
+TOOL_FAILED = "A consulta falhou agora. Diga que não conseguiu consultar e ofereça tentar de novo."
 
 LOCAL_GREETING = "Oi! Como posso te ajudar?"
 
@@ -132,9 +154,11 @@ class Assistant(Agent):
         cloud: CloudTranscriber | None,
         publish: Publish,
         fixed_greeting: str | None = None,
+        text_tool_calls: bool = False,
     ) -> None:
         """
         Args:
+            text_tool_calls: the LLM writes its tool calls as text, see `gemma_tool_text`.
             fixed_greeting: spoken as is, instead of asking the LLM for a greeting. A local
                 LLM keeps the prompt it has already read, and a greeting generated from extra
                 instructions makes it read the whole conversation again on the first question.
@@ -143,6 +167,7 @@ class Assistant(Agent):
         self._cloud = cloud
         self._publish = publish
         self._fixed_greeting = fixed_greeting
+        self._text_tool_calls = text_tool_calls
         self._warm_up: asyncio.Task[None] | None = None
 
     async def on_enter(self) -> None:
@@ -161,7 +186,7 @@ class Assistant(Agent):
         chat_ctx.add_message(role="assistant", content=greeting)
         chat_ctx.add_message(role="user", content="oi")
         try:
-            async with self.session.llm.chat(chat_ctx=chat_ctx) as stream:
+            async with self.session.llm.chat(chat_ctx=chat_ctx, tools=self.tools) as stream:
                 async for _ in stream:
                     break
         except Exception:
@@ -194,6 +219,73 @@ class Assistant(Agent):
                     )
             yield event
 
+    async def llm_node(
+        self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: ModelSettings
+    ) -> AsyncGenerator[llm.ChatChunk | str, None]:
+        if not self._text_tool_calls:
+            async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
+                yield chunk
+            return
+        answer = Agent.default.llm_node(self, tool_history_as_text(chat_ctx), tools, model_settings)
+        async for chunk in tool_calls_from_text(answer):
+            yield chunk
+
+    async def _use_tool(self, name: str, detail: str, lookup: Awaitable[str]) -> str:
+        """Runs one lookup and tells the panel when it starts, ends or fails."""
+        started = time.perf_counter()
+        self._publish({"type": "tool", "event": "start", "name": name, "detail": detail})
+
+        def report(event: str, **fields: Any) -> None:
+            seconds = time.perf_counter() - started
+            self._publish(
+                {"type": "tool", "event": event, "name": name, "detail": detail, "seconds": seconds}
+                | fields
+            )
+
+        try:
+            result = await lookup
+        except (assistant_tools.PlaceNotFoundError, assistant_tools.UnknownCurrencyError) as error:
+            report("error", error=str(error))
+            raise ToolError(f"Não encontrei: {detail}. Peça para a pessoa repetir.") from error
+        except Exception as error:
+            logger.exception("tool %s failed", name)
+            report("error", error=f"{type(error).__name__}: {error}")
+            raise ToolError(TOOL_FAILED) from error
+        report("done", result=result)
+        return result
+
+    @function_tool
+    async def get_current_time(self) -> str:
+        """Diz a hora e a data de agora."""
+        return await self._use_tool("hora", TIMEZONE, _resolved(assistant_tools.current_time(TIMEZONE)))
+
+    @function_tool
+    async def get_weather(self, city: str) -> str:
+        """Diz o tempo de agora e a previsão de hoje em uma cidade.
+
+        Args:
+            city: nome da cidade, por exemplo "Goiânia".
+        """
+        return await self._use_tool("clima", city, assistant_tools.weather(city))
+
+    @function_tool
+    async def get_exchange_rate(self, currency: str) -> str:
+        """Diz quanto vale uma moeda estrangeira em reais.
+
+        Args:
+            currency: código de três letras da moeda, por exemplo "USD" para dólar ou "EUR" para euro.
+        """
+        return await self._use_tool("câmbio", currency, assistant_tools.exchange_rate(currency))
+
+    @function_tool
+    async def search_web(self, query: str) -> str:
+        """Busca na web. Use para notícias, fatos recentes e o que você não sabe com certeza.
+
+        Args:
+            query: termos da busca, em poucas palavras.
+        """
+        return await self._use_tool("busca na web", query, assistant_tools.search_web(query))
+
     async def transcription_node(
         self, text: AsyncIterable[str | TimedString], model_settings: ModelSettings
     ) -> AsyncGenerator[str | TimedString, None]:
@@ -202,6 +294,10 @@ class Assistant(Agent):
         async for delta in text:
             self._publish({"type": "answer", "event": "delta", "text": str(delta)})
             yield delta
+
+
+async def _resolved(value: str) -> str:
+    return value
 
 
 def turn_metrics(event: ConversationItemAddedEvent) -> dict[str, Any] | None:
@@ -252,6 +348,8 @@ async def entrypoint(ctx: JobContext) -> None:
         answer_llm = openai.LLM(
             model=llm_model,
             base_url=os.environ.get("LOCAL_LLM_BASE_URL", LOCAL_LLM_BASE_URL),
+            # Low, so the choice between answering and calling a tool does not vary by run.
+            temperature=0.2,
             api_key="local",
         )
         speech = ctx.proc.userdata["tts"]
@@ -300,7 +398,12 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     await session.start(
         room=ctx.room,
-        agent=Assistant(cloud=cloud, publish=publish, fixed_greeting=fixed_greeting),
+        agent=Assistant(
+            cloud=cloud,
+            publish=publish,
+            fixed_greeting=fixed_greeting,
+            text_tool_calls=voice_stack() == LOCAL_STACK,
+        ),
     )
 
 

@@ -18,6 +18,11 @@ through `llama-cpp-python`) answers and [Piper](https://github.com/OHF-Voice/pip
 That mode needs no API key, no GPU and, once the models are on disk, no internet. The panel then
 shows no cloud comparison.
 
+The agent can also look things up while it talks: the current time, the weather in a city
+(Open-Meteo), an exchange rate in reais (Frankfurter) and the web (DuckDuckGo through `ddgs`). None
+of them needs a key. In the `local` stack these lookups are the only network calls, and the panel
+lists each one with its duration and result.
+
 ## Status
 
 This is a demo that runs on one machine. It was exercised with a recorded utterance played into a
@@ -86,7 +91,7 @@ sentences.
 
 On an Intel Core i7-1355U laptop, 2026-11-30, LiveKit Agents 1.9.0 and livekit-server 1.13.11:
 
-- `uv run pytest` passes 22 tests. Eight of them run the real model on a FLEURS pt_br utterance
+- `uv run pytest` passes 38 tests. Eight of them run the real model on a FLEURS pt_br utterance
   through the LiveKit streaming interface, including 48 kHz input and silence, and three
   synthesize speech with the real Piper voice.
 - The same utterance played into a room reached the panel as interim and final jvscribe
@@ -112,6 +117,15 @@ The `local` stack, on 8 vCPUs of an AMD EPYC 9355P VPS that was also running oth
 - The answers were short and in correct Portuguese. In one of the eight turns jvscribe heard
   "agente de voz" as "age de voz" and the LLM answered about something else.
 - The processes of the demo held 6.7 GB of memory, 4.7 GB of it in the LLM server.
+- With the tools declared, a turn that needs no tool still started in 2.3 s. A turn that called a
+  tool started 3.7 to 4.9 s after the question, because the LLM runs twice: once to ask for the
+  tool and once to phrase the result. A web search added about 4 s on top of that.
+- Gemma 4 E2B called the right tool, or none, in 15 of 16 written test questions once the
+  instructions put the rule first. With the tools mentioned in passing it did so in 5 of 16 and
+  made up the time, the weather and the exchange rate.
+- In a spoken conversation it called the time, weather, exchange-rate and search tools. The
+  weather lookup failed in one run because jvscribe heard "Goiânia" as "luyânia", and in another
+  run the LLM corrected "no iania" to "Goiânia" by itself.
 - Not checked yet: the `local` stack on a laptop CPU, and a conversation with the network cable
   unplugged.
 
@@ -126,6 +140,12 @@ a WER of 15.99% on FLEURS pt_br `test[0:100]` (2,552 words, greedy CTC).
 - The local LLM has about 2 billion effective parameters. It handles small talk and short factual
   questions; it was not evaluated on anything harder, and it does not recover from a transcript
   that lost the key word.
+- The local LLM sometimes answers from memory a question that needed the web search, and then the
+  answer can be wrong or out of date. Asking it to search ("pesquisa na web...") avoids that.
+- `llama-cpp-python` does not parse Gemma's tool calls, so `gemma_tool_text.py` reads them from the
+  answer text. Another local model needs its own reader or a server that returns OpenAI tool calls.
+- The web search depends on DuckDuckGo answering an unofficial client. It took about 4 s per
+  search from the test server and returned no results for one query from another network.
 - The comparison shows one cloud model on your own voice. It is not a benchmark.
 - The 40x real-time figure on the jvscribe model card is a one-pass decode. Streaming re-decodes a
   sliding window, so the speed the panel shows is lower.

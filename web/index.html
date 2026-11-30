@@ -8,7 +8,7 @@
   :root {
     --bg: #03080f; --panel: rgba(8, 22, 36, .72); --line: rgba(88, 214, 255, .22);
     --text: #d8f3ff; --muted: #6f93a8; --cyan: #4fdcff; --amber: #ffb547; --red: #ff5d6c;
-    --stt: #4fdcff; --llm: #ffb547; --tts: #b68cff; --cloud: #7aa7ff;
+    --stt: #4fdcff; --llm: #ffb547; --tts: #6fe3a5; --tool: #b68cff; --cloud: #7aa7ff;
     --mono: "JetBrains Mono", "Fira Code", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
     --sans: ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
   }
@@ -88,13 +88,14 @@
   #spark i { flex: 1; max-width: 18px; background: var(--cyan); opacity: .55; min-height: 2px; }
   #spark i:last-child { opacity: 1; box-shadow: 0 0 10px var(--cyan); }
 
-  #log { max-height: 260px; overflow-y: auto; display: grid; gap: 10px; font-size: 13px; }
+  #log { max-height: 200px; overflow-y: auto; display: grid; gap: 10px; font-size: 13px; }
   #log .who { font: 10px var(--mono); letter-spacing: .18em; color: var(--muted); }
   #log .agent .who { color: var(--cyan); }
   .pair { padding: 8px 0; border-top: 1px dashed rgba(88, 214, 255, .14); font-size: 13px; }
   .pair:first-child { border-top: 0; padding-top: 0; }
   .tag { font: 10px var(--mono); letter-spacing: .16em; text-transform: uppercase; margin-top: 6px; }
-  .tag.local { color: var(--stt); } .tag.cloud { color: var(--cloud); }
+  .tag.local { color: var(--stt); } .tag.cloud { color: var(--cloud); } .tag.tool { color: var(--tool); }
+  #tools .meta { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
   .meta { color: var(--muted); font: 11px var(--mono); }
   .empty { color: var(--muted); font-size: 13px; }
 
@@ -150,6 +151,10 @@
       <div id="spark" title="Tempo de resposta dos últimos turnos"></div>
     </section>
     <section class="panel">
+      <h2>Ferramentas</h2>
+      <div id="tools"><div class="empty">Hora, clima, câmbio e busca na web. Cada consulta aparece aqui.</div></div>
+    </section>
+    <section class="panel">
       <h2>Registro</h2>
       <div id="log"><div class="empty">A conversa aparece aqui.</div></div>
     </section>
@@ -161,8 +166,8 @@ const { Room, RoomEvent, Track } = LivekitClient;
 const PANEL_TOPIC = "jvscribe-panel";
 const BAR_SCALE_SECONDS = 2.5;
 const SPARK_TURNS = 10;
-const STATE_LABELS = { idle: "EM ESPERA", initializing: "INICIANDO", listening: "OUVINDO", thinking: "PROCESSANDO", speaking: "FALANDO" };
-const STATE_COLORS = { idle: "#3d7f99", initializing: "#3d7f99", listening: "#4fdcff", thinking: "#ffb547", speaking: "#9df1ff" };
+const STATE_LABELS = { idle: "EM ESPERA", initializing: "INICIANDO", listening: "OUVINDO", thinking: "PROCESSANDO", speaking: "FALANDO", tool: "CONSULTANDO" };
+const STATE_COLORS = { idle: "#3d7f99", initializing: "#3d7f99", listening: "#4fdcff", thinking: "#ffb547", speaking: "#9df1ff", tool: "#b68cff" };
 const el = (id) => document.getElementById(id);
 const seconds = (value) => (value == null ? "n/d" : value.toFixed(2).replace(".", ","));
 
@@ -181,6 +186,7 @@ let room = null;
 let agentState = "idle";
 let cloudComparison = false;
 let lastUserMetrics = {};
+let toolSeconds = 0;
 let startedAt = null;
 const openPairs = [];
 const totals = [];
@@ -247,7 +253,7 @@ function drawCore(now) {
   }
   level += (target - level) * 0.25;
   const breath = 0.5 + 0.5 * Math.sin(time * 1.6);
-  const thinking = agentState === "thinking";
+  const thinking = agentState === "thinking" || agentState === "tool";
 
   context.setTransform(1, 0, 0, 1, 0, 0);
   context.clearRect(0, 0, size, size);
@@ -331,9 +337,9 @@ function drawCore(now) {
 }
 
 /* ---------- panels ---------- */
-function setState(state) {
+function setState(state, detail) {
   agentState = state;
-  el("state").textContent = STATE_LABELS[state] || state.toUpperCase();
+  el("state").textContent = (STATE_LABELS[state] || state.toUpperCase()) + (detail ? " · " + detail.toUpperCase() : "");
   el("state").style.color = STATE_COLORS[state] || STATE_COLORS.idle;
 }
 
@@ -387,6 +393,7 @@ function showLatency(metrics) {
   el("total").textContent = seconds(total);
   el("bars").replaceChildren();
   bar("Entender a fala", lastUserMetrics.end_of_turn_delay, "--stt");
+  if (toolSeconds) bar("Consultar ferramentas", toolSeconds, "--tool");
   bar("Escrever a primeira frase", metrics.llm_node_ttfs ?? metrics.llm_node_ttft, "--llm");
   bar("Gerar a voz", metrics.tts_node_ttfb, "--tts");
   totals.push(total);
@@ -406,9 +413,29 @@ function showTurn(message) {
   const entry = node("div", isUser ? "user" : "agent");
   entry.append(node("div", "who", isUser ? "VOCÊ" : "AGENTE"), node("div", null, message.text));
   el("log").prepend(entry);
-  if (isUser) { lastUserMetrics = message.metrics; return; }
+  if (isUser) { lastUserMetrics = message.metrics; toolSeconds = 0; return; }
   el("said").textContent = message.text;
   showLatency(message.metrics);
+}
+
+function showTool(message) {
+  if (message.event === "start") {
+    setState("tool", message.name);
+    el("said").textContent = "";
+    return;
+  }
+  setState("thinking");
+  toolSeconds += message.seconds;
+  clearPlaceholder(el("tools"));
+  const failed = message.event === "error";
+  const entry = node("div", "pair");
+  entry.append(
+    node("div", "tag tool", `${message.name} · ${seconds(message.seconds)} s`),
+    node("div", null, message.detail),
+    node("div", "meta", failed ? "falhou: " + message.error : message.result),
+  );
+  el("tools").prepend(entry);
+  while (el("tools").children.length > 4) el("tools").lastChild.remove();
 }
 
 function showModels(message) {
@@ -431,6 +458,7 @@ function onData(payload, _participant, _kind, topic) {
   else if (message.type === "turn") showTurn(message);
   else if (message.type === "models") showModels(message);
   else if (message.type === "state") setState(message.state);
+  else if (message.type === "tool") showTool(message);
   else if (message.type === "answer") {
     if (message.event === "start") el("said").textContent = "";
     else el("said").textContent += message.text;
