@@ -1,0 +1,11 @@
+.venv/
+.vendor/
+.bin/
+.env
+__pycache__/
+.pytest_cache/
+# FLEURS audio is CC-BY-4.0 but is fetched on demand, see scripts/fetch_test_audio.py
+tests/fixtures/*.wav
+tests/fixtures/*.txt
+.claude/
+BACKLOG.md
