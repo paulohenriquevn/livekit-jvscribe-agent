@@ -7,7 +7,9 @@ answer. None of the services needs an API key.
 from __future__ import annotations
 
 import asyncio
+import re
 import socket
+import unicodedata
 from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -111,12 +113,43 @@ async def _get_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
             return await response.json()
 
 
+def _folded(text: str) -> str:
+    """Lower case with no accents or punctuation, to compare place names as they are spoken."""
+    plain = unicodedata.normalize("NFKD", text.lower())
+    plain = "".join(char for char in plain if not unicodedata.combining(char))
+    return " ".join(re.sub(r"[^a-z0-9 ]", " ", plain).split())
+
+
+def choose_place(candidates: list[dict[str, Any]], region_hint: str) -> dict[str, Any]:
+    """The candidate whose state or country matches the hint, else the first, most populous one."""
+    hint = _folded(region_hint)
+    if hint:
+        for candidate in candidates:
+            regions = (_folded(candidate.get(key) or "") for key in ("admin1", "country"))
+            if any(region and (region in hint or hint in region) for region in regions):
+                return candidate
+    return candidates[0]
+
+
+async def find_place(spoken: str) -> dict[str, Any]:
+    """Resolves a place as people say it, such as "Bom Sucesso Minas Gerais".
+
+    The geocoding service matches the city name alone, so a name followed by its state finds
+    nothing. The words are tried as a city name from the longest prefix to the shortest, and
+    the words left over pick among cities that share the name.
+    """
+    words = re.sub(r"[,;/-]", " ", spoken).split()
+    for size in range(len(words), 0, -1):
+        name, region_hint = " ".join(words[:size]), " ".join(words[size:])
+        found = await _get_json(GEOCODING_URL, {"name": name, "count": 10, "language": "pt"})
+        if found.get("results"):
+            return choose_place(found["results"], region_hint)
+    raise PlaceNotFoundError(f"no place named {spoken!r}")
+
+
 async def weather(city: str) -> str:
-    """Current conditions and today's range for the best match of `city`."""
-    found = await _get_json(GEOCODING_URL, {"name": city, "count": 1, "language": "pt"})
-    if not found.get("results"):
-        raise PlaceNotFoundError(f"no place named {city!r}")
-    place = found["results"][0]
+    """Current conditions and today's range for `city`, which may carry its state or country."""
+    place = await find_place(city)
     forecast = await _get_json(
         FORECAST_URL,
         {

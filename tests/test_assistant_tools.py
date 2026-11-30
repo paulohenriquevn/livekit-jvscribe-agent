@@ -59,3 +59,35 @@ def test_search_results_are_numbered_and_their_snippets_cut():
 
 def test_an_empty_search_says_so():
     assert assistant_tools.describe_results([]) == "A busca não trouxe resultados."
+
+
+HOMONYMS = [
+    {"name": "Bom Sucesso", "admin1": "Minas Gerais", "country": "Brasil"},
+    {"name": "Bom Sucesso", "admin1": "Paraná", "country": "Brasil"},
+    {"name": "Bom Sucesso", "admin1": "Paraíba", "country": "Brasil"},
+]
+
+
+def test_the_state_said_after_the_city_picks_among_cities_with_the_same_name():
+    assert assistant_tools.choose_place(HOMONYMS, "parana")["admin1"] == "Paraná"
+    assert assistant_tools.choose_place(HOMONYMS, "Minas Gerais")["admin1"] == "Minas Gerais"
+
+
+def test_without_a_state_or_with_an_unknown_one_the_first_city_is_used():
+    assert assistant_tools.choose_place(HOMONYMS, "")["admin1"] == "Minas Gerais"
+    assert assistant_tools.choose_place(HOMONYMS, "minhas gerais")["admin1"] == "Minas Gerais"
+
+
+async def test_a_city_said_with_its_state_and_no_comma_is_found(monkeypatch):
+    asked = []
+
+    async def fake_geocoding(url, params):
+        asked.append(params["name"])
+        return {"results": HOMONYMS} if params["name"] == "Bom Sucesso" else {}
+
+    monkeypatch.setattr(assistant_tools, "_get_json", fake_geocoding)
+
+    place = await assistant_tools.find_place("Bom Sucesso Paraná")
+
+    assert place["admin1"] == "Paraná"
+    assert asked == ["Bom Sucesso Paraná", "Bom Sucesso"]

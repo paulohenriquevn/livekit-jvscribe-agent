@@ -322,7 +322,7 @@ class Assistant(Agent):
         """Diz o tempo de agora e a previsão de hoje em uma cidade.
 
         Args:
-            city: nome da cidade, por exemplo "Goiânia".
+            city: nome da cidade, com o estado se a pessoa disser, por exemplo "Bom Sucesso, Minas Gerais".
         """
         return await self._use_tool("clima", city, assistant_tools.weather(city))
 
