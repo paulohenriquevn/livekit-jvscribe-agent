@@ -32,7 +32,8 @@ from livekit.agents import (
     llm,
     stt,
 )
-from livekit.agents.voice.events import ConversationItemAddedEvent
+from livekit.agents.voice.events import AgentStateChangedEvent, ConversationItemAddedEvent
+from livekit.agents.voice.io import TimedString
 from livekit.plugins import openai, silero
 
 from livekit_jvscribe import JvscribeSTT
@@ -193,6 +194,15 @@ class Assistant(Agent):
                     )
             yield event
 
+    async def transcription_node(
+        self, text: AsyncIterable[str | TimedString], model_settings: ModelSettings
+    ) -> AsyncGenerator[str | TimedString, None]:
+        """Sends the answer to the panel while it is written, so the caption follows the voice."""
+        self._publish({"type": "answer", "event": "start"})
+        async for delta in text:
+            self._publish({"type": "answer", "event": "delta", "text": str(delta)})
+            yield delta
+
 
 def turn_metrics(event: ConversationItemAddedEvent) -> dict[str, Any] | None:
     """The latency figures LiveKit attaches to a finished user or assistant turn."""
@@ -273,6 +283,10 @@ async def entrypoint(ctx: JobContext) -> None:
         message = turn_metrics(event)
         if message is not None:
             publish(message)
+
+    @session.on("agent_state_changed")
+    def on_state(event: AgentStateChangedEvent) -> None:
+        publish({"type": "state", "state": event.new_state})
 
     publish(
         {

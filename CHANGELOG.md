@@ -13,3 +13,4 @@
 
 ### Changed
 - The web panel loads the LiveKit browser client from `web/vendor/`, fetched by `scripts/setup.sh`, so it opens with no internet (#1)
+- The web panel is redrawn around an audio-reactive core that shows whether the agent is listening, writing or speaking, with the answer as a live caption and the response time of each turn beside it (#1)
