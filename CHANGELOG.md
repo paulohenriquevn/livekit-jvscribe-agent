@@ -14,5 +14,7 @@
 - `FINAL_STT_MODEL` makes a local Whisper model transcribe each finished utterance again, and `FasterWhisperSTT` wraps faster-whisper as a LiveKit Agents plugin (#1)
 
 ### Changed
+- The agent takes short spoken commands and answers in full: "notícias" returns a spoken summary of up to five news items, "tempo em SP" the conditions now and a three-day forecast, and "o que é NestJS" an explanation built from a web search (#1)
+- The weather lookup accepts a Brazilian state abbreviation after the city or alone, where it means the state capital, and ignores "Brasil" at the end (#1)
 - The web panel loads the LiveKit browser client from `web/vendor/`, fetched by `scripts/setup.sh`, so it opens with no internet (#1)
 - The web panel is redrawn around an audio-reactive core that shows whether the agent is listening, writing or speaking, with the answer as a live caption and the response time of each turn beside it (#1)

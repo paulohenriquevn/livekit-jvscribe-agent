@@ -16,9 +16,10 @@ FORECAST = {
         "relative_humidity_2m": 67,
     },
     "daily": {
-        "temperature_2m_max": [30.7],
-        "temperature_2m_min": [20.8],
-        "precipitation_probability_max": [69],
+        "weather_code": [2, 63, 0],
+        "temperature_2m_max": [30.7, 28.2, 31.0],
+        "temperature_2m_min": [20.8, 19.9, 20.1],
+        "precipitation_probability_max": [69, 90, 10],
     },
 }
 
@@ -29,11 +30,13 @@ def test_time_is_spoken_with_weekday_and_month_names():
     )
 
 
-def test_weather_gives_rounded_conditions_and_the_range_of_the_day():
+def test_weather_gives_the_conditions_now_and_three_days_of_forecast():
     assert assistant_tools.describe_weather(GOIANIA, FORECAST) == (
-        "Goiânia (Goiás, Brasil): 27 graus, sensação de 31, parcialmente nublado, "
+        "Goiânia (Goiás, Brasil), agora: 27 graus, sensação de 31, parcialmente nublado, "
         "umidade de 67% e vento de 6 km/h. "
-        "Hoje a máxima é 31, a mínima é 21 e a chance de chuva é 69%."
+        "Hoje: parcialmente nublado, máxima de 31, mínima de 21 e chance de chuva de 69%. "
+        "Amanhã: chuva, máxima de 28, mínima de 20 e chance de chuva de 90%. "
+        "Depois de amanhã: céu limpo, máxima de 31, mínima de 20 e chance de chuva de 10%."
     )
 
 
@@ -50,7 +53,10 @@ def test_rate_is_given_in_reais_with_a_decimal_comma_and_a_spoken_date():
 
 
 def test_search_results_are_numbered_and_their_snippets_cut():
-    results = [{"title": "Título", "body": "x" * 500}, {"title": "Outro", "body": "curto"}]
+    results = [
+        {"title": "Título", "body": "x" * 500},
+        {"title": "Outro", "body": "curto"},
+    ]
 
     text = assistant_tools.describe_results(results)
 
@@ -100,14 +106,55 @@ def test_a_query_about_news_is_recognized_with_or_without_the_accent():
 
 
 def test_news_results_name_their_source():
-    results = [{"title": "Manchete", "source": "Jornal", "body": "resumo"}, {"title": "Outra", "body": "texto"}]
+    results = [
+        {"title": "Manchete", "source": "Jornal", "body": "resumo"},
+        {"title": "Outra", "body": "texto"},
+    ]
 
     assert assistant_tools.describe_news(results) == (
-        "1. Manchete (Jornal): resumo 2. Outra (fonte não informada): texto"
+        "Notícia 1 (Jornal): Manchete. resumo\nNotícia 2 (fonte não informada): Outra. texto"
     )
 
 
 def test_wikipedia_snippets_lose_their_highlight_markup():
-    pages = [{"title": "Canberra", "snippet": 'a <span class="searchmatch">capital</span> da Austrália'}]
+    pages = [
+        {
+            "title": "Canberra",
+            "snippet": 'a <span class="searchmatch">capital</span> da Austrália',
+        }
+    ]
 
     assert assistant_tools.describe_wikipedia(pages) == "1. Canberra: a capital da Austrália"
+
+
+async def names_asked_for(monkeypatch, spoken: str) -> tuple[list[str], dict]:
+    asked = []
+    cities = {
+        "Bom Sucesso": HOMONYMS,
+        "São Paulo": [{"name": "São Paulo", "admin1": "São Paulo", "country": "Brasil"}],
+    }
+
+    async def fake_geocoding(url, params):
+        asked.append(params["name"])
+        return {"results": cities[params["name"]]} if params["name"] in cities else {}
+
+    monkeypatch.setattr(assistant_tools, "_get_json", fake_geocoding)
+    return asked, await assistant_tools.find_place(spoken)
+
+
+async def test_a_state_abbreviation_after_the_city_picks_the_state(monkeypatch):
+    _, place = await names_asked_for(monkeypatch, "Bom Sucesso PR")
+
+    assert place["admin1"] == "Paraná"
+
+
+async def test_the_country_said_at_the_end_is_ignored(monkeypatch):
+    _, place = await names_asked_for(monkeypatch, "Bom Sucesso MG Brasil")
+
+    assert place["admin1"] == "Minas Gerais"
+
+
+async def test_a_state_abbreviation_alone_means_the_state_capital(monkeypatch):
+    _, place = await names_asked_for(monkeypatch, "SP")
+
+    assert (place["name"], place["admin1"]) == ("São Paulo", "São Paulo")

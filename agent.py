@@ -42,7 +42,10 @@ from livekit.agents import (
     llm,
     stt,
 )
-from livekit.agents.voice.events import AgentStateChangedEvent, ConversationItemAddedEvent
+from livekit.agents.voice.events import (
+    AgentStateChangedEvent,
+    ConversationItemAddedEvent,
+)
 from livekit.agents.voice.io import TimedString
 from livekit.plugins import openai, silero
 
@@ -85,24 +88,56 @@ def voice_stack() -> str:
         )
     return stack
 
-# A 2-billion-parameter model only calls tools reliably when the rule comes first and is
-# categorical: with the tools mentioned in passing, Gemma 4 E2B called the right tool in 5 of 16
-# test questions and made up the rest; with this wording, in 15 of 16.
+
+# A 2-billion-parameter model only calls tools reliably when the rule comes first, is categorical
+# and nothing competes with it. Right tool on 22 short written commands, Gemma 4 E2B at
+# temperature 0.2: this text, 21 (twice); the same text without the widened list of subjects and
+# the three examples, 9; with tool names in it, 12, because the model writes the name as plain
+# text; with a section on how to phrase each kind of answer, 13, because the model then writes an
+# answer in that format from memory. One more example ("explique Docker") dropped it to 16 and 17.
+# So this text only decides what to do, and how to phrase the answer travels with each tool
+# result, in `ANSWER_GUIDES`. Measure before changing a word.
 INSTRUCTIONS = """\
 Você é uma assistente de voz em português do Brasil.
 
-Você não sabe a hora, a data, o clima, a cotação de moedas nem fatos atuais. Nunca responda essas
-coisas de memória. Sempre que a pessoa perguntar sobre hora ou data, clima, cotação de moeda,
-notícias, pessoas em cargos, resultados de esporte ou pedir uma pesquisa, chame a ferramenta certa
-imediatamente, sem avisar e sem perguntar nada antes.
+Você não sabe a hora, a data, o clima, a cotação de moedas, as notícias, fatos atuais nem o que são
+tecnologias, produtos e empresas. Nunca responda essas coisas de memória. Sempre que a pessoa falar
+de hora ou data, tempo ou clima, dólar, euro ou outra moeda, notícias, pessoas em cargos, resultados
+de esporte, pedir uma pesquisa ou pedir para explicar o que é alguma coisa, chame a ferramenta certa
+imediatamente, sem avisar e sem perguntar nada antes. A pessoa fala pouco, como quem dá um comando:
+"notícias" quer dizer as últimas notícias do Brasil, "dólar" quer dizer a cotação do dólar, "tempo
+em SP" quer dizer a previsão do tempo em São Paulo.
 
-Para conversa comum, responda direto, sem ferramenta.
+Para cumprimento, agradecimento, piada, conta ou conselho, responda direto, sem ferramenta.
 
-Responda sempre em uma ou duas frases curtas, em tom de conversa, sem listas e sem emoji. Depois
-que o resultado de uma ferramenta chegar, responda usando só o que ele diz.
+Depois que o resultado de uma ferramenta chegar, responda usando só o que ele diz e siga a
+orientação que vem junto dele. Fale em frases corridas, sem listas e sem emoji.
 
 O texto da pessoa vem de um reconhecedor de fala que erra nomes próprios; deduza pelo contexto.
 """
+
+ANSWER_RULES = (
+    "Use só o que está acima, sem inventar. Fale em frases corridas, sem símbolos e sem endereços "
+    "de sites. Termine com uma frase curta oferecendo o próximo passo."
+)
+# How to phrase the answer, appended to the tool result so it is the last thing the model reads.
+ANSWER_GUIDES = {
+    "news": (
+        "Responda agora com um resumo de todas as notícias acima, uma frase para cada notícia, na "
+        "ordem, começando cada frase por Primeira, Segunda, Terceira e assim por diante. Não "
+        "fale de notícia que não está acima. " + ANSWER_RULES
+    ),
+    "weather": (
+        "Responda agora com a previsão completa: como está agora, depois hoje, amanhã e depois de "
+        "amanhã, com máxima, mínima e chance de chuva. " + ANSWER_RULES
+    ),
+    "search": (
+        "Responda agora à pergunta da pessoa, começando pela resposta direta em uma frase. Se ela "
+        "pediu para explicar o que é uma coisa, continue dizendo para que serve e quando usar, em "
+        "mais três ou quatro frases. " + ANSWER_RULES
+    ),
+    "value": "Responda agora em uma frase com esse valor.",
+}
 
 TIMEZONE = os.environ.get("AGENT_TIMEZONE", "America/Sao_Paulo")
 TOOL_FAILED = "A consulta falhou agora. Diga que não conseguiu consultar e ofereça tentar de novo."
@@ -148,7 +183,13 @@ class CloudTranscriber:
             # panel shows that the cloud column stopped and why.
             self._stopped = True
             logger.exception("cloud STT comparison stopped")
-            self._publish({"type": "comparison_error", "source": CLOUD_SOURCE, "error": str(error)})
+            self._publish(
+                {
+                    "type": "comparison_error",
+                    "source": CLOUD_SOURCE,
+                    "error": str(error),
+                }
+            )
 
     async def aclose(self) -> None:
         if self._stream is not None:
@@ -278,7 +319,10 @@ class Assistant(Agent):
         )
 
     async def llm_node(
-        self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: ModelSettings
+        self,
+        chat_ctx: llm.ChatContext,
+        tools: list[llm.Tool],
+        model_settings: ModelSettings,
     ) -> AsyncGenerator[llm.ChatChunk | str, None]:
         if not self._text_tool_calls:
             async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
@@ -288,21 +332,33 @@ class Assistant(Agent):
         async for chunk in tool_calls_from_text(answer):
             yield chunk
 
-    async def _use_tool(self, name: str, detail: str, lookup: Awaitable[str]) -> str:
-        """Runs one lookup and tells the panel when it starts, ends or fails."""
+    async def _use_tool(self, name: str, detail: str, lookup: Awaitable[str], guide: str) -> str:
+        """Runs one lookup and tells the panel when it starts, ends or fails.
+
+        The LLM receives the result followed by `ANSWER_GUIDES[guide]`; the panel, the result.
+        """
         started = time.perf_counter()
         self._publish({"type": "tool", "event": "start", "name": name, "detail": detail})
 
         def report(event: str, **fields: Any) -> None:
             seconds = time.perf_counter() - started
             self._publish(
-                {"type": "tool", "event": event, "name": name, "detail": detail, "seconds": seconds}
+                {
+                    "type": "tool",
+                    "event": event,
+                    "name": name,
+                    "detail": detail,
+                    "seconds": seconds,
+                }
                 | fields
             )
 
         try:
             result = await lookup
-        except (assistant_tools.PlaceNotFoundError, assistant_tools.UnknownCurrencyError) as error:
+        except (
+            assistant_tools.PlaceNotFoundError,
+            assistant_tools.UnknownCurrencyError,
+        ) as error:
             report("error", error=str(error))
             raise ToolError(f"Não encontrei: {detail}. Peça para a pessoa repetir.") from error
         except Exception as error:
@@ -310,21 +366,22 @@ class Assistant(Agent):
             report("error", error=f"{type(error).__name__}: {error}")
             raise ToolError(TOOL_FAILED) from error
         report("done", result=result)
-        return result
+        return f"{result}\n\n{ANSWER_GUIDES[guide]}"
 
     @function_tool
     async def get_current_time(self) -> str:
         """Diz a hora e a data de agora."""
-        return await self._use_tool("hora", TIMEZONE, _resolved(assistant_tools.current_time(TIMEZONE)))
+        now = _resolved(assistant_tools.current_time(TIMEZONE))
+        return await self._use_tool("hora", TIMEZONE, now, "value")
 
     @function_tool
     async def get_weather(self, city: str) -> str:
-        """Diz o tempo de agora e a previsão de hoje em uma cidade.
+        """Diz o tempo de agora e a previsão de hoje, amanhã e depois de amanhã em uma cidade.
 
         Args:
-            city: nome da cidade, com o estado se a pessoa disser, por exemplo "Bom Sucesso, Minas Gerais".
+            city: nome da cidade, com o estado se a pessoa disser, por exemplo "Bom Sucesso MG" ou "SP".
         """
-        return await self._use_tool("clima", city, assistant_tools.weather(city))
+        return await self._use_tool("clima", city, assistant_tools.weather(city), "weather")
 
     @function_tool
     async def get_exchange_rate(self, currency: str) -> str:
@@ -333,16 +390,18 @@ class Assistant(Agent):
         Args:
             currency: código de três letras da moeda, por exemplo "USD" para dólar ou "EUR" para euro.
         """
-        return await self._use_tool("câmbio", currency, assistant_tools.exchange_rate(currency))
+        rate = assistant_tools.exchange_rate(currency)
+        return await self._use_tool("câmbio", currency, rate, "value")
 
     @function_tool
     async def search_web(self, query: str) -> str:
-        """Busca na web. Use para notícias, fatos recentes e o que você não sabe com certeza.
+        """Busca na web notícias, fatos atuais, pessoas, e a documentação de tecnologias e produtos.
 
         Args:
-            query: termos da busca, em poucas palavras.
+            query: termos da busca, por exemplo "últimas notícias do Brasil hoje" ou "NestJS documentação oficial o que é".
         """
-        return await self._use_tool("busca na web", query, assistant_tools.search_web(query))
+        guide = "news" if assistant_tools.asks_for_news(query) else "search"
+        return await self._use_tool("busca na web", query, assistant_tools.search_web(query), guide)
 
     async def transcription_node(
         self, text: AsyncIterable[str | TimedString], model_settings: ModelSettings
@@ -361,7 +420,10 @@ async def _resolved(value: str) -> str:
 def turn_metrics(event: ConversationItemAddedEvent) -> dict[str, Any] | None:
     """The latency figures LiveKit attaches to a finished user or assistant turn."""
     item = event.item
-    if getattr(item, "type", None) != "message" or item.role not in ("user", "assistant"):
+    if getattr(item, "type", None) != "message" or item.role not in (
+        "user",
+        "assistant",
+    ):
         return None
     return {
         "type": "turn",

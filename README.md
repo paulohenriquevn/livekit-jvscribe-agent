@@ -91,7 +91,7 @@ sentences.
 
 On an Intel Core i7-1355U laptop, 2026-11-30, LiveKit Agents 1.9.0 and livekit-server 1.13.11:
 
-- `uv run pytest` passes 51 tests. Eight of them run the real model on a FLEURS pt_br utterance
+- `uv run pytest` passes 54 tests. Eight of them run the real model on a FLEURS pt_br utterance
   through the LiveKit streaming interface, including 48 kHz input and silence, and three
   synthesize speech with the real Piper voice.
 - The same utterance played into a room reached the panel as interim and final jvscribe
@@ -120,9 +120,13 @@ The `local` stack, on 8 vCPUs of an AMD EPYC 9355P VPS that was also running oth
 - With the tools declared, a turn that needs no tool still started in 2.3 s. A turn that called a
   tool started 3.7 to 4.9 s after the question, because the LLM runs twice: once to ask for the
   tool and once to phrase the result. A web search added about 4 s on top of that.
-- Gemma 4 E2B called the right tool, or none, in 15 of 16 written test questions once the
-  instructions put the rule first. With the tools mentioned in passing it did so in 5 of 16 and
-  made up the time, the weather and the exchange rate.
+- Gemma 4 E2B called the right tool, or none, in 21 of 22 short written commands such as
+  "dólar", "tempo em SP" and "o que é NestJS", in two runs. The miss was "explique sobre docker",
+  answered from memory. The wording is fragile: the same instructions with the tools mentioned in
+  passing got 5 of 16, with the tool names written out 12 of 22, and with one more example 16 and
+  17 of 22. The comment above `INSTRUCTIONS` in `agent.py` lists what was tried.
+- How to phrase the answer travels with each tool result and not in the instructions. A section
+  on answer format in the instructions made the model write a well-formatted answer from memory.
 - In a spoken conversation it called the time, weather, exchange-rate and search tools. The
   weather lookup failed in one run because jvscribe heard "Goiânia" as "luyânia", and in another
   run the LLM corrected "no iania" to "Goiânia" by itself.

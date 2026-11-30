@@ -24,9 +24,36 @@ EXCHANGE_URL = "https://api.frankfurter.dev/v1/latest"
 WIKIPEDIA_URL = "https://pt.wikipedia.org/w/api.php"
 WEB_ENGINES = ("yahoo", "bing")
 SEARCH_RESULTS = 4
+NEWS_RESULTS = 5
+FORECAST_DAYS = 3
+DAY_NAMES = ("Hoje", "Amanhã", "Depois de amanhã")
+
+# Brazilian state abbreviations as people say them after a city ("Bom Sucesso MG") or alone
+# ("tempo em SP"), with the state name the geocoding service uses and the state capital.
+STATES = {
+    "AC": ("Acre", "Rio Branco"), "AL": ("Alagoas", "Maceió"), "AP": ("Amapá", "Macapá"),
+    "AM": ("Amazonas", "Manaus"), "BA": ("Bahia", "Salvador"), "CE": ("Ceará", "Fortaleza"),
+    "DF": ("Distrito Federal", "Brasília"), "ES": ("Espírito Santo", "Vitória"),
+    "GO": ("Goiás", "Goiânia"), "MA": ("Maranhão", "São Luís"), "MT": ("Mato Grosso", "Cuiabá"),
+    "MS": ("Mato Grosso do Sul", "Campo Grande"), "MG": ("Minas Gerais", "Belo Horizonte"),
+    "PA": ("Pará", "Belém"), "PB": ("Paraíba", "João Pessoa"), "PR": ("Paraná", "Curitiba"),
+    "PE": ("Pernambuco", "Recife"), "PI": ("Piauí", "Teresina"),
+    "RJ": ("Rio de Janeiro", "Rio de Janeiro"), "RN": ("Rio Grande do Norte", "Natal"),
+    "RS": ("Rio Grande do Sul", "Porto Alegre"), "RO": ("Rondônia", "Porto Velho"),
+    "RR": ("Roraima", "Boa Vista"), "SC": ("Santa Catarina", "Florianópolis"),
+    "SP": ("São Paulo", "São Paulo"), "SE": ("Sergipe", "Aracaju"), "TO": ("Tocantins", "Palmas"),
+}  # fmt: skip
 SNIPPET_CHARACTERS = 220
 
-WEEKDAYS = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"]
+WEEKDAYS = [
+    "segunda-feira",
+    "terça-feira",
+    "quarta-feira",
+    "quinta-feira",
+    "sexta-feira",
+    "sábado",
+    "domingo",
+]
 MONTHS = [
     "janeiro", "fevereiro", "março", "abril", "maio", "junho",
     "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",
@@ -72,15 +99,20 @@ def describe_weather(place: dict[str, Any], forecast: dict[str, Any]) -> str:
     current, daily = forecast["current"], forecast["daily"]
     sky = WEATHER_CODES.get(current["weather_code"], "tempo instável")
     region = ", ".join(part for part in (place.get("admin1"), place.get("country")) if part)
-    return (
-        f"{place['name']} ({region}): {round(current['temperature_2m'])} graus, "
+    now = (
+        f"{place['name']} ({region}), agora: {round(current['temperature_2m'])} graus, "
         f"sensação de {round(current['apparent_temperature'])}, {sky}, "
         f"umidade de {round(current['relative_humidity_2m'])}% e "
-        f"vento de {round(current['wind_speed_10m'])} km/h. "
-        f"Hoje a máxima é {round(daily['temperature_2m_max'][0])}, "
-        f"a mínima é {round(daily['temperature_2m_min'][0])} e "
-        f"a chance de chuva é {round(daily['precipitation_probability_max'][0])}%."
+        f"vento de {round(current['wind_speed_10m'])} km/h."
     )
+    days = [
+        f"{DAY_NAMES[index]}: {WEATHER_CODES.get(daily['weather_code'][index], 'tempo instável')}, "
+        f"máxima de {round(daily['temperature_2m_max'][index])}, "
+        f"mínima de {round(daily['temperature_2m_min'][index])} e "
+        f"chance de chuva de {round(daily['precipitation_probability_max'][index])}%."
+        for index in range(min(len(DAY_NAMES), len(daily["temperature_2m_max"])))
+    ]
+    return " ".join([now, *days])
 
 
 def describe_rate(currency: str, rate: float, quoted_on: str) -> str:
@@ -141,6 +173,16 @@ async def find_place(spoken: str) -> dict[str, Any]:
     the words left over pick among cities that share the name.
     """
     words = re.sub(r"[,;/-]", " ", spoken).split()
+    while len(words) > 1 and _folded(words[-1]) in ("brasil", "brazil"):
+        words.pop()
+    if not words:
+        raise PlaceNotFoundError(f"no place named {spoken!r}")
+    state = STATES.get(words[-1].upper())
+    if state and len(words) == 1:
+        # A state alone means its capital, the usual sense of "tempo em SP".
+        words = [*state[1].split(), *state[0].split()]
+    elif state:
+        words = [*words[:-1], *state[0].split()]
     for size in range(len(words), 0, -1):
         name, region_hint = " ".join(words[:size]), " ".join(words[size:])
         found = await _get_json(GEOCODING_URL, {"name": name, "count": 10, "language": "pt"})
@@ -150,7 +192,7 @@ async def find_place(spoken: str) -> dict[str, Any]:
 
 
 async def weather(city: str) -> str:
-    """Current conditions and today's range for `city`, which may carry its state or country."""
+    """Current conditions and three days of forecast for `city`, said with or without its state."""
     place = await find_place(city)
     forecast = await _get_json(
         FORECAST_URL,
@@ -158,8 +200,8 @@ async def weather(city: str) -> str:
             "latitude": place["latitude"],
             "longitude": place["longitude"],
             "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m,relative_humidity_2m",
-            "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
-            "forecast_days": 1,
+            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+            "forecast_days": FORECAST_DAYS,
             "timezone": "auto",
         },
     )
@@ -185,9 +227,9 @@ def asks_for_news(query: str) -> bool:
 def describe_news(results: list[dict[str, str]]) -> str:
     if not results:
         return "A busca não trouxe resultados."
-    return " ".join(
-        f"{position}. {result['title']} ({result.get('source') or 'fonte não informada'}): "
-        f"{(result.get('body') or '')[:SNIPPET_CHARACTERS]}"
+    return "\n".join(
+        f"Notícia {position} ({result.get('source') or 'fonte não informada'}): "
+        f"{result['title']}. {(result.get('body') or '')[:SNIPPET_CHARACTERS]}"
         for position, result in enumerate(results, start=1)
     )
 
@@ -204,7 +246,13 @@ def describe_wikipedia(pages: list[dict[str, str]]) -> str:
 async def search_wikipedia(query: str) -> str:
     found = await _get_json(
         WIKIPEDIA_URL,
-        {"action": "query", "list": "search", "srsearch": query, "srlimit": SEARCH_RESULTS, "format": "json"},
+        {
+            "action": "query",
+            "list": "search",
+            "srsearch": query,
+            "srlimit": SEARCH_RESULTS,
+            "format": "json",
+        },
     )
     return describe_wikipedia(found["query"]["search"])
 
@@ -221,7 +269,7 @@ async def search_web(query: str) -> str:
 
     def search(kind: str) -> str:
         if kind == "news":
-            return describe_news(DDGS().news(query, region="br-pt", max_results=SEARCH_RESULTS))
+            return describe_news(DDGS().news(query, region="br-pt", max_results=NEWS_RESULTS))
         return describe_results(
             DDGS().text(query, region="br-pt", max_results=SEARCH_RESULTS, backend=kind)
         )
