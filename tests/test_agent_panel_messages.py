@@ -99,3 +99,68 @@ def test_unknown_voice_stack_fails_naming_the_supported_values(monkeypatch):
 
     with pytest.raises(agent.UnknownVoiceStackError, match="'openai' or 'local'"):
         agent.voice_stack()
+
+
+def test_second_transcription_is_off_unless_a_model_is_named(monkeypatch):
+    monkeypatch.delenv("FINAL_STT_MODEL", raising=False)
+    assert agent.final_stt_model() is None
+
+    monkeypatch.setenv("FINAL_STT_MODEL", "off")
+    assert agent.final_stt_model() is None
+
+
+def test_second_transcription_uses_the_model_named_in_the_environment(monkeypatch):
+    monkeypatch.setenv("FINAL_STT_MODEL", "small")
+
+    assert agent.final_stt_model() == "small"
+
+
+class FixedSTT(stt.STT):
+    """An STT that returns the same text for any audio."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(capabilities=stt.STTCapabilities(streaming=False, interim_results=False))
+        self._text = text
+
+    @property
+    def model(self) -> str:
+        return "fixed"
+
+    async def _recognize_impl(self, buffer, *, language=None, conn_options=None):
+        if self._text == "fail":
+            raise RuntimeError("decoder crashed")
+        return stt.SpeechEvent(
+            type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+            alternatives=[stt.SpeechData(language="pt", text=self._text)],
+        )
+
+
+def streaming_final(text: str) -> stt.SpeechEvent:
+    return stt.SpeechEvent(
+        type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+        alternatives=[stt.SpeechData(language="pt-BR", text=text)],
+    )
+
+
+SILENCE = [rtc.AudioFrame(bytes(640), 16000, 1, 320)]
+
+
+async def test_second_transcription_replaces_the_text_the_llm_reads_and_reaches_the_panel():
+    sent = []
+    assistant = agent.Assistant(cloud=None, publish=sent.append, final_stt=FixedSTT("tempo em Goiânia"))
+
+    event = await assistant._refined(streaming_final("tempo em luyânia"), SILENCE)
+
+    assert event.alternatives[0].text == "tempo em Goiânia"
+    assert [(m["source"], m["text"], m["model"]) for m in sent] == [
+        ("refined", "tempo em Goiânia", "fixed")
+    ]
+
+
+async def test_streaming_transcript_is_kept_when_the_second_transcription_fails_or_is_empty():
+    for text in ("fail", ""):
+        assistant = agent.Assistant(cloud=None, publish=lambda m: None, final_stt=FixedSTT(text))
+
+        event = await assistant._refined(streaming_final("tempo em luyânia"), SILENCE)
+
+        assert event.alternatives[0].text == "tempo em luyânia"

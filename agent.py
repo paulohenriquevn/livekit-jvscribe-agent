@@ -1,6 +1,10 @@
 """Voice agent in Brazilian Portuguese whose speech-to-text runs on the local CPU.
 
-jvscribe transcribes the user's speech with no network call. `VOICE_STACK` picks the rest:
+jvscribe transcribes the user's speech with no network call and feeds the live caption. With
+`FINAL_STT_MODEL` set, a Whisper model, also on the CPU, transcribes each finished utterance again
+and the agent answers from that text: `small` makes about half the word errors of jvscribe and
+costs about a second and more than a gigabyte of memory, so it is off by default.
+`VOICE_STACK` picks the rest:
 
 - `openai` (default): OpenAI answers and speaks, and the same audio also goes to a cloud STT,
   only for the side-by-side comparison shown by the web panel. The agent never reads the
@@ -19,6 +23,7 @@ import json
 import logging
 import os
 import time
+from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable
 from typing import Any
 
@@ -43,6 +48,7 @@ from livekit.plugins import openai, silero
 
 import assistant_tools
 from gemma_tool_text import tool_calls_from_text, tool_history_as_text
+from livekit_faster_whisper import FasterWhisperSTT
 from livekit_jvscribe import JvscribeSTT
 from livekit_piper import PiperTTS
 from livekit_piper.tts import DEFAULT_VOICE
@@ -53,6 +59,10 @@ logger = logging.getLogger("jvscribe-agent")
 
 PANEL_TOPIC = "jvscribe-panel"
 LOCAL_SOURCE = "jvscribe"
+REFINED_SOURCE = "refined"
+FINAL_STT_OFF = "off"
+# Audio kept for the second transcription. Whisper reads at most 30 s at a time.
+REFINE_WINDOW_SECONDS = 20.0
 CLOUD_SOURCE = "openai"
 
 VOICE_STACK_VAR = "VOICE_STACK"
@@ -155,9 +165,12 @@ class Assistant(Agent):
         publish: Publish,
         fixed_greeting: str | None = None,
         text_tool_calls: bool = False,
+        final_stt: stt.STT | None = None,
     ) -> None:
         """
         Args:
+            final_stt: transcribes each finished utterance again; its text replaces the
+                streaming transcript the LLM would otherwise read.
             text_tool_calls: the LLM writes its tool calls as text, see `gemma_tool_text`.
             fixed_greeting: spoken as is, instead of asking the LLM for a greeting. A local
                 LLM keeps the prompt it has already read, and a greeting generated from extra
@@ -168,6 +181,7 @@ class Assistant(Agent):
         self._publish = publish
         self._fixed_greeting = fixed_greeting
         self._text_tool_calls = text_tool_calls
+        self._final_stt = final_stt
         self._warm_up: asyncio.Task[None] | None = None
 
     async def on_enter(self) -> None:
@@ -196,8 +210,17 @@ class Assistant(Agent):
     async def stt_node(
         self, audio: AsyncIterable[rtc.AudioFrame], model_settings: ModelSettings
     ) -> AsyncGenerator[stt.SpeechEvent | str, None]:
+        recent: deque[rtc.AudioFrame] = deque()
+        recent_seconds = 0.0
+
         async def shared_audio() -> AsyncGenerator[rtc.AudioFrame, None]:
+            nonlocal recent_seconds
             async for frame in audio:
+                if self._final_stt is not None:
+                    recent.append(frame)
+                    recent_seconds += frame.duration
+                    while recent_seconds > REFINE_WINDOW_SECONDS:
+                        recent_seconds -= recent.popleft().duration
                 if self._cloud is not None:
                     self._cloud.push_frame(frame)
                 yield frame
@@ -217,7 +240,42 @@ class Assistant(Agent):
                             **(data.metadata or {}),
                         }
                     )
+                if is_final and self._final_stt is not None:
+                    utterance = list(recent)
+                    recent.clear()
+                    recent_seconds = 0.0
+                    event = await self._refined(event, utterance)
             yield event
+
+    async def _refined(
+        self, event: stt.SpeechEvent, utterance: list[rtc.AudioFrame]
+    ) -> stt.SpeechEvent:
+        """The final transcript with its text replaced by the second, slower transcription."""
+        started = time.perf_counter()
+        try:
+            refined = await self._final_stt.recognize(utterance)
+        except Exception:
+            # The streaming transcript is still a usable answer to "what was said".
+            logger.exception("second transcription failed, keeping the streaming transcript")
+            return event
+        text = refined.alternatives[0].text.strip()
+        if not text:
+            return event
+        self._publish(
+            {
+                "type": "transcript",
+                "source": REFINED_SOURCE,
+                "final": True,
+                "text": text,
+                "model": self._final_stt.model,
+                "seconds": time.perf_counter() - started,
+            }
+        )
+        language = event.alternatives[0].language
+        return stt.SpeechEvent(
+            type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+            alternatives=[stt.SpeechData(language=language, text=text)],
+        )
 
     async def llm_node(
         self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: ModelSettings
@@ -313,10 +371,22 @@ def turn_metrics(event: ConversationItemAddedEvent) -> dict[str, Any] | None:
     }
 
 
+def final_stt_model() -> str | None:
+    """Whisper model for the second transcription, from `FINAL_STT_MODEL`; none when unset."""
+    model = os.environ.get("FINAL_STT_MODEL", FINAL_STT_OFF)
+    return None if model == FINAL_STT_OFF else model
+
+
 def prewarm(proc: JobProcess) -> None:
     """Loads the models once per worker process, so a new room does not wait for them."""
     proc.userdata["vad"] = silero.VAD.load()
     proc.userdata["stt"] = JvscribeSTT()
+    model = final_stt_model()
+    proc.userdata["final_stt"] = (
+        FasterWhisperSTT(model=model, threads=int(os.environ.get("FINAL_STT_THREADS", "4")))
+        if model
+        else None
+    )
     if voice_stack() == LOCAL_STACK:
         proc.userdata["tts"] = PiperTTS(voice=os.environ.get("PIPER_VOICE", DEFAULT_VOICE))
 
@@ -391,6 +461,7 @@ async def entrypoint(ctx: JobContext) -> None:
             "type": "models",
             "stack": voice_stack(),
             "local": session.stt.model,
+            "final": final_stt_model(),
             "cloud": cloud_model,
             "llm": llm_model,
             "tts": speech.model,
@@ -403,6 +474,7 @@ async def entrypoint(ctx: JobContext) -> None:
             publish=publish,
             fixed_greeting=fixed_greeting,
             text_tool_calls=voice_stack() == LOCAL_STACK,
+            final_stt=ctx.proc.userdata["final_stt"],
         ),
     )
 

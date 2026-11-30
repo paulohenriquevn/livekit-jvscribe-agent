@@ -91,7 +91,7 @@ sentences.
 
 On an Intel Core i7-1355U laptop, 2026-11-30, LiveKit Agents 1.9.0 and livekit-server 1.13.11:
 
-- `uv run pytest` passes 38 tests. Eight of them run the real model on a FLEURS pt_br utterance
+- `uv run pytest` passes 45 tests. Eight of them run the real model on a FLEURS pt_br utterance
   through the LiveKit streaming interface, including 48 kHz input and silence, and three
   synthesize speech with the real Piper voice.
 - The same utterance played into a room reached the panel as interim and final jvscribe
@@ -126,6 +126,12 @@ The `local` stack, on 8 vCPUs of an AMD EPYC 9355P VPS that was also running oth
 - In a spoken conversation it called the time, weather, exchange-rate and search tools. The
   weather lookup failed in one run because jvscribe heard "Goiânia" as "luyânia", and in another
   run the LLM corrected "no iania" to "Goiânia" by itself.
+- On 40 FLEURS pt_br utterances (1,035 words, mean 13.6 s, 4 threads), jvscribe had a WER of
+  15.27% and decoded an utterance in 0.17 s; faster-whisper `small` had 7.25% in 0.96 s and
+  `large-v3-turbo` had 3.38% in 3.27 s, all with greedy decoding and int8 weights.
+- With `FINAL_STT_MODEL=small` the agent answered from the Whisper text, and a turn that called the
+  time tool started after 4.6 s instead of 3.7 to 3.9 s. In that run the demo passed the 7.5 GB
+  memory limit it was given and was stopped, so the option is off by default.
 - Not checked yet: the `local` stack on a laptop CPU, and a conversation with the network cable
   unplugged.
 

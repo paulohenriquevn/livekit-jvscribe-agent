@@ -11,6 +11,7 @@
 - `VOICE_STACK=local` runs the whole conversation on the machine, with a local LLM server and Piper, and needs no API key (#1)
 - `PiperTTS`, a LiveKit Agents text-to-speech plugin that runs Piper on the local CPU (#1)
 - The agent looks up the current time, the weather, an exchange rate and the web through tools, and the panel lists each lookup (#1)
+- `FINAL_STT_MODEL` makes a local Whisper model transcribe each finished utterance again, and `FasterWhisperSTT` wraps faster-whisper as a LiveKit Agents plugin (#1)
 
 ### Changed
 - The web panel loads the LiveKit browser client from `web/vendor/`, fetched by `scripts/setup.sh`, so it opens with no internet (#1)

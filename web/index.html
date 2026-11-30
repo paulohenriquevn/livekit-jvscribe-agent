@@ -94,7 +94,7 @@
   .pair { padding: 8px 0; border-top: 1px dashed rgba(88, 214, 255, .14); font-size: 13px; }
   .pair:first-child { border-top: 0; padding-top: 0; }
   .tag { font: 10px var(--mono); letter-spacing: .16em; text-transform: uppercase; margin-top: 6px; }
-  .tag.local { color: var(--stt); } .tag.cloud { color: var(--cloud); } .tag.tool { color: var(--tool); }
+  .tag.local { color: var(--stt); } .tag.cloud { color: var(--cloud); } .tag.tool { color: var(--tool); } .tag.refined { color: var(--tts); }
   #tools .meta { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
   .meta { color: var(--muted); font: 11px var(--mono); }
   .empty { color: var(--muted); font-size: 13px; }
@@ -365,6 +365,16 @@ function showTranscript(message) {
     while (el("pairs").children.length > 4) el("pairs").lastChild.remove();
     return;
   }
+  if (message.source === "refined") {
+    el("heard").replaceChildren(node("span", "label", "você  "), node("span", null, message.text));
+    const pair = el("pairs").firstElementChild;
+    if (!pair || pair.classList.contains("empty")) return;
+    pair.append(
+      node("div", "tag refined", `whisper ${message.model}, CPU · ${seconds(message.seconds)} s`),
+      node("div", null, message.text),
+    );
+    return;
+  }
   const open = openPairs.shift();
   if (!open) return;
   const difference = message.at - open.at;
@@ -441,7 +451,7 @@ function showTool(message) {
 function showModels(message) {
   cloudComparison = message.cloud != null;
   const local = message.stack === "local";
-  el("m-stt").textContent = message.local;
+  el("m-stt").textContent = message.final ? `${message.local} + whisper ${message.final}` : message.local;
   el("m-llm").textContent = message.llm;
   el("m-tts").textContent = message.tts;
   el("m-run").textContent = local ? "CPU, sem chave de API" : "fala em CPU, resposta e voz na OpenAI";
