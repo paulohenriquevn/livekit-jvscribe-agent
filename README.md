@@ -19,7 +19,7 @@ That mode needs no API key, no GPU and, once the models are on disk, no internet
 shows no cloud comparison.
 
 The agent can also look things up while it talks: the current time, the weather in a city
-(Open-Meteo), an exchange rate in reais (Frankfurter) and the web (DuckDuckGo through `ddgs`). None
+(Open-Meteo), an exchange rate in reais (Frankfurter) and the web (`ddgs` and Wikipedia). None
 of them needs a key. In the `local` stack these lookups are the only network calls, and the panel
 lists each one with its duration and result.
 
@@ -91,7 +91,7 @@ sentences.
 
 On an Intel Core i7-1355U laptop, 2026-11-30, LiveKit Agents 1.9.0 and livekit-server 1.13.11:
 
-- `uv run pytest` passes 45 tests. Eight of them run the real model on a FLEURS pt_br utterance
+- `uv run pytest` passes 51 tests. Eight of them run the real model on a FLEURS pt_br utterance
   through the LiveKit streaming interface, including 48 kHz input and silence, and three
   synthesize speech with the real Piper voice.
 - The same utterance played into a room reached the panel as interim and final jvscribe
@@ -150,8 +150,10 @@ a WER of 15.99% on FLEURS pt_br `test[0:100]` (2,552 words, greedy CTC).
   answer can be wrong or out of date. Asking it to search ("pesquisa na web...") avoids that.
 - `llama-cpp-python` does not parse Gemma's tool calls, so `gemma_tool_text.py` reads them from the
   answer text. Another local model needs its own reader or a server that returns OpenAI tool calls.
-- The web search depends on DuckDuckGo answering an unofficial client. It took about 4 s per
-  search from the test server and returned no results for one query from another network.
+- The web search has no official source. News come from the `ddgs` news search, web results from
+  the Yahoo and Bing engines of `ddgs`, which answer an unofficial client, and the Wikipedia API
+  is the last resort. From the test server each engine alone returned nothing for one query in
+  four; with the three in a row, eight of eight test queries got results in 0.7 to 5.9 s.
 - The comparison shows one cloud model on your own voice. It is not a benchmark.
 - The 40x real-time figure on the jvscribe model card is a one-pass decode. Streaming re-decodes a
   sliding window, so the speed the panel shows is lower.

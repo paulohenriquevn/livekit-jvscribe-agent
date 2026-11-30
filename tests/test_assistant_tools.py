@@ -91,3 +91,23 @@ async def test_a_city_said_with_its_state_and_no_comma_is_found(monkeypatch):
 
     assert place["admin1"] == "Paraná"
     assert asked == ["Bom Sucesso Paraná", "Bom Sucesso"]
+
+
+def test_a_query_about_news_is_recognized_with_or_without_the_accent():
+    assert assistant_tools.asks_for_news("últimas notícias do Brasil")
+    assert assistant_tools.asks_for_news("NOTICIAS de tecnologia")
+    assert not assistant_tools.asks_for_news("presidente da França")
+
+
+def test_news_results_name_their_source():
+    results = [{"title": "Manchete", "source": "Jornal", "body": "resumo"}, {"title": "Outra", "body": "texto"}]
+
+    assert assistant_tools.describe_news(results) == (
+        "1. Manchete (Jornal): resumo 2. Outra (fonte não informada): texto"
+    )
+
+
+def test_wikipedia_snippets_lose_their_highlight_markup():
+    pages = [{"title": "Canberra", "snippet": 'a <span class="searchmatch">capital</span> da Austrália'}]
+
+    assert assistant_tools.describe_wikipedia(pages) == "1. Canberra: a capital da Austrália"

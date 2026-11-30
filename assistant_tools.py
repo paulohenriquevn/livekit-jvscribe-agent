@@ -21,6 +21,8 @@ REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=8)
 GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 EXCHANGE_URL = "https://api.frankfurter.dev/v1/latest"
+WIKIPEDIA_URL = "https://pt.wikipedia.org/w/api.php"
+WEB_ENGINES = ("yahoo", "bing")
 SEARCH_RESULTS = 4
 SNIPPET_CHARACTERS = 220
 
@@ -176,11 +178,58 @@ async def exchange_rate(currency: str) -> str:
     return describe_rate(code, quote["rates"]["BRL"], quote["date"])
 
 
+def asks_for_news(query: str) -> bool:
+    return "noticia" in _folded(query)
+
+
+def describe_news(results: list[dict[str, str]]) -> str:
+    if not results:
+        return "A busca não trouxe resultados."
+    return " ".join(
+        f"{position}. {result['title']} ({result.get('source') or 'fonte não informada'}): "
+        f"{(result.get('body') or '')[:SNIPPET_CHARACTERS]}"
+        for position, result in enumerate(results, start=1)
+    )
+
+
+def describe_wikipedia(pages: list[dict[str, str]]) -> str:
+    if not pages:
+        return "A busca não trouxe resultados."
+    return " ".join(
+        f"{position}. {page['title']}: {re.sub(r'<[^>]+>', '', page['snippet'])[:SNIPPET_CHARACTERS]}"
+        for position, page in enumerate(pages, start=1)
+    )
+
+
+async def search_wikipedia(query: str) -> str:
+    found = await _get_json(
+        WIKIPEDIA_URL,
+        {"action": "query", "list": "search", "srsearch": query, "srlimit": SEARCH_RESULTS, "format": "json"},
+    )
+    return describe_wikipedia(found["query"]["search"])
+
+
 async def search_web(query: str) -> str:
-    """Titles and snippets of the first web results for `query`."""
+    """Titles and snippets of the first results for `query`, from news when it asks for news.
+
+    Web results come from engines that answer an unofficial client: from a server they returned
+    nothing for one query in four. So the engines are tried in order of how often they answered,
+    and the Wikipedia API, which is official and needs no key, is the last resort.
+    """
     from ddgs import DDGS
+    from ddgs.exceptions import DDGSException
 
-    def search() -> list[dict[str, str]]:
-        return DDGS().text(query, region="br-pt", max_results=SEARCH_RESULTS)
+    def search(kind: str) -> str:
+        if kind == "news":
+            return describe_news(DDGS().news(query, region="br-pt", max_results=SEARCH_RESULTS))
+        return describe_results(
+            DDGS().text(query, region="br-pt", max_results=SEARCH_RESULTS, backend=kind)
+        )
 
-    return describe_results(await asyncio.to_thread(search))
+    kinds = ("news", *WEB_ENGINES) if asks_for_news(query) else WEB_ENGINES
+    for kind in kinds:
+        try:
+            return await asyncio.to_thread(search, kind)
+        except DDGSException:
+            continue
+    return await search_wikipedia(query)
