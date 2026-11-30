@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from livekit import rtc
 from livekit.agents import llm, stt
 from livekit.agents.voice.events import ConversationItemAddedEvent
 from livekit.plugins import silero
 
+import agent
 from agent import CloudTranscriber, turn_metrics
 
 
@@ -77,3 +80,22 @@ async def test_a_failing_cloud_stt_is_reported_once_and_stops_receiving_audio(mo
         {"type": "comparison_error", "source": "openai", "error": "api key rejected"}
     ]
     assert len(opened) == 1
+
+
+def test_voice_stack_defaults_to_openai(monkeypatch):
+    monkeypatch.delenv("VOICE_STACK", raising=False)
+
+    assert agent.voice_stack() == "openai"
+
+
+def test_voice_stack_local_is_selected_by_the_environment(monkeypatch):
+    monkeypatch.setenv("VOICE_STACK", "local")
+
+    assert agent.voice_stack() == "local"
+
+
+def test_unknown_voice_stack_fails_naming_the_supported_values(monkeypatch):
+    monkeypatch.setenv("VOICE_STACK", "cloud")
+
+    with pytest.raises(agent.UnknownVoiceStackError, match="'openai' or 'local'"):
+        agent.voice_stack()

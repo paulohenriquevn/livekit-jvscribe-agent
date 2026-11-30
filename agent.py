@@ -1,8 +1,12 @@
 """Voice agent in Brazilian Portuguese whose speech-to-text runs on the local CPU.
 
-jvscribe transcribes the user's speech with no network call. The same audio also goes to a
-cloud STT, only for the side-by-side comparison shown by the web panel: the agent never
-reads the cloud transcript.
+jvscribe transcribes the user's speech with no network call. `VOICE_STACK` picks the rest:
+
+- `openai` (default): OpenAI answers and speaks, and the same audio also goes to a cloud STT,
+  only for the side-by-side comparison shown by the web panel. The agent never reads the
+  cloud transcript.
+- `local`: a local OpenAI-compatible LLM server answers and Piper speaks, so no audio or text
+  leaves the machine and there is no cloud comparison.
 """
 
 from __future__ import annotations
@@ -25,12 +29,15 @@ from livekit.agents import (
     JobProcess,
     ModelSettings,
     cli,
+    llm,
     stt,
 )
 from livekit.agents.voice.events import ConversationItemAddedEvent
 from livekit.plugins import openai, silero
 
 from livekit_jvscribe import JvscribeSTT
+from livekit_piper import PiperTTS
+from livekit_piper.tts import DEFAULT_VOICE
 
 load_dotenv()
 
@@ -40,12 +47,34 @@ PANEL_TOPIC = "jvscribe-panel"
 LOCAL_SOURCE = "jvscribe"
 CLOUD_SOURCE = "openai"
 
+VOICE_STACK_VAR = "VOICE_STACK"
+OPENAI_STACK = "openai"
+LOCAL_STACK = "local"
+LOCAL_LLM_BASE_URL = "http://127.0.0.1:8081/v1"
+LOCAL_LLM_MODEL = "gemma-4-E2B-it"
+
+
+class UnknownVoiceStackError(ValueError):
+    """`VOICE_STACK` holds a value other than `openai` or `local`."""
+
+
+def voice_stack() -> str:
+    """The stack chosen by `VOICE_STACK`, `openai` when unset."""
+    stack = os.environ.get(VOICE_STACK_VAR, OPENAI_STACK)
+    if stack not in (OPENAI_STACK, LOCAL_STACK):
+        raise UnknownVoiceStackError(
+            f"{VOICE_STACK_VAR}={stack!r} is not supported, use {OPENAI_STACK!r} or {LOCAL_STACK!r}"
+        )
+    return stack
+
 INSTRUCTIONS = """\
 Você é uma assistente de voz que conversa em português do Brasil.
 Responda em uma ou duas frases curtas, em tom de conversa, sem listas, sem markdown e sem emoji.
 O que a pessoa fala chega a você por um reconhecedor de fala que erra nomes próprios e palavras
 raras. Quando uma palavra parecer trocada, deduza pelo contexto; se não der, peça para repetir.
 """
+
+LOCAL_GREETING = "Oi! Como posso te ajudar?"
 
 Publish = Callable[[dict[str, Any]], None]
 
@@ -96,22 +125,55 @@ class CloudTranscriber:
 
 
 class Assistant(Agent):
-    def __init__(self, *, cloud: CloudTranscriber, publish: Publish) -> None:
+    def __init__(
+        self,
+        *,
+        cloud: CloudTranscriber | None,
+        publish: Publish,
+        fixed_greeting: str | None = None,
+    ) -> None:
+        """
+        Args:
+            fixed_greeting: spoken as is, instead of asking the LLM for a greeting. A local
+                LLM keeps the prompt it has already read, and a greeting generated from extra
+                instructions makes it read the whole conversation again on the first question.
+        """
         super().__init__(instructions=INSTRUCTIONS)
         self._cloud = cloud
         self._publish = publish
+        self._fixed_greeting = fixed_greeting
+        self._warm_up: asyncio.Task[None] | None = None
 
     async def on_enter(self) -> None:
-        self.session.generate_reply(
-            instructions="Cumprimente em uma frase e pergunte como pode ajudar."
-        )
+        if self._fixed_greeting is None:
+            self.session.generate_reply(
+                instructions="Cumprimente em uma frase e pergunte como pode ajudar."
+            )
+            return
+        self.session.say(self._fixed_greeting)
+        self._warm_up = asyncio.create_task(self._read_prompt_ahead(self._fixed_greeting))
+
+    async def _read_prompt_ahead(self, greeting: str) -> None:
+        """Makes the local LLM read the instructions while the greeting is being spoken."""
+        chat_ctx = llm.ChatContext()
+        chat_ctx.add_message(role="system", content=INSTRUCTIONS)
+        chat_ctx.add_message(role="assistant", content=greeting)
+        chat_ctx.add_message(role="user", content="oi")
+        try:
+            async with self.session.llm.chat(chat_ctx=chat_ctx) as stream:
+                async for _ in stream:
+                    break
+        except Exception:
+            # Only the first answer gets slower without it, so the conversation goes on.
+            logger.exception("local LLM warm-up failed")
 
     async def stt_node(
         self, audio: AsyncIterable[rtc.AudioFrame], model_settings: ModelSettings
     ) -> AsyncGenerator[stt.SpeechEvent | str, None]:
         async def shared_audio() -> AsyncGenerator[rtc.AudioFrame, None]:
             async for frame in audio:
-                self._cloud.push_frame(frame)
+                if self._cloud is not None:
+                    self._cloud.push_frame(frame)
                 yield frame
 
         async for event in Agent.default.stt_node(self, shared_audio(), model_settings):
@@ -149,6 +211,8 @@ def prewarm(proc: JobProcess) -> None:
     """Loads the models once per worker process, so a new room does not wait for them."""
     proc.userdata["vad"] = silero.VAD.load()
     proc.userdata["stt"] = JvscribeSTT()
+    if voice_stack() == LOCAL_STACK:
+        proc.userdata["tts"] = PiperTTS(voice=os.environ.get("PIPER_VOICE", DEFAULT_VOICE))
 
 
 server = AgentServer(setup_fnc=prewarm)
@@ -169,18 +233,35 @@ async def entrypoint(ctx: JobContext) -> None:
         task.add_done_callback(pending.discard)
 
     vad: silero.VAD = ctx.proc.userdata["vad"]
-    cloud_model = os.environ.get("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe")
-    cloud = CloudTranscriber(
-        cloud_stt=openai.STT(model=cloud_model, language="pt", use_realtime=False),
-        vad=vad,
-        publish=publish,
-    )
-    ctx.add_shutdown_callback(cloud.aclose)
+    cloud: CloudTranscriber | None = None
+    cloud_model: str | None = None
+    fixed_greeting: str | None = None
+    if voice_stack() == LOCAL_STACK:
+        llm_model = os.environ.get("LOCAL_LLM_MODEL", LOCAL_LLM_MODEL)
+        # The local server checks no key, but the client refuses to start without one.
+        answer_llm = openai.LLM(
+            model=llm_model,
+            base_url=os.environ.get("LOCAL_LLM_BASE_URL", LOCAL_LLM_BASE_URL),
+            api_key="local",
+        )
+        speech = ctx.proc.userdata["tts"]
+        fixed_greeting = LOCAL_GREETING
+    else:
+        llm_model = os.environ.get("OPENAI_LLM_MODEL", "gpt-4.1-mini")
+        answer_llm = openai.LLM(model=llm_model)
+        speech = openai.TTS(instructions="Fale em português do Brasil, em tom natural de conversa.")
+        cloud_model = os.environ.get("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe")
+        cloud = CloudTranscriber(
+            cloud_stt=openai.STT(model=cloud_model, language="pt", use_realtime=False),
+            vad=vad,
+            publish=publish,
+        )
+        ctx.add_shutdown_callback(cloud.aclose)
 
     session = AgentSession(
         stt=ctx.proc.userdata["stt"],
-        llm=openai.LLM(model=os.environ.get("OPENAI_LLM_MODEL", "gpt-4.1-mini")),
-        tts=openai.TTS(instructions="Fale em português do Brasil, em tom natural de conversa."),
+        llm=answer_llm,
+        tts=speech,
         vad=vad,
         # Both choices keep the turn logic on this machine: the default interruption model
         # is a LiveKit Cloud service, which a local server cannot reach.
@@ -193,8 +274,20 @@ async def entrypoint(ctx: JobContext) -> None:
         if message is not None:
             publish(message)
 
-    publish({"type": "models", "local": session.stt.model, "cloud": cloud_model})
-    await session.start(room=ctx.room, agent=Assistant(cloud=cloud, publish=publish))
+    publish(
+        {
+            "type": "models",
+            "stack": voice_stack(),
+            "local": session.stt.model,
+            "cloud": cloud_model,
+            "llm": llm_model,
+            "tts": speech.model,
+        }
+    )
+    await session.start(
+        room=ctx.room,
+        agent=Assistant(cloud=cloud, publish=publish, fixed_greeting=fixed_greeting),
+    )
 
 
 if __name__ == "__main__":

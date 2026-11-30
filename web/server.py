@@ -13,6 +13,8 @@ from livekit import api
 load_dotenv()
 
 PAGE = Path(__file__).parent / "index.html"
+# The LiveKit browser client, fetched by scripts/setup.sh so the panel also works offline.
+VENDOR = Path(__file__).parent / "vendor"
 HOST = os.environ.get("PANEL_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PANEL_PORT", "8080"))
 
@@ -35,7 +37,11 @@ async def token(_: web.Request) -> web.Response:
 
 def main() -> None:
     app = web.Application()
-    app.add_routes([web.get("/", index), web.get("/token", token)])
+    if not (VENDOR / "livekit-client.umd.js").is_file():
+        raise FileNotFoundError(
+            f"{VENDOR / 'livekit-client.umd.js'} is missing, run scripts/setup.sh to fetch it"
+        )
+    app.add_routes([web.get("/", index), web.get("/token", token), web.static("/vendor", VENDOR)])
     web.run_app(app, host=HOST, port=PORT)
 
 

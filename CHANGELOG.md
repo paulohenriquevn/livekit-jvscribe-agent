@@ -8,3 +8,8 @@
 - Web panel that shows the live transcript, both recognizers on the same audio and the latency of each stage per turn (#1)
 - `scripts/setup.sh` and `scripts/run.sh` to fetch jvscribe and livekit-server and start the server, the agent and the panel (#1)
 - `scripts/speak_into_room.py` to play a WAV file into a room and print the panel messages (#1)
+- `VOICE_STACK=local` runs the whole conversation on the machine, with a local LLM server and Piper, and needs no API key (#1)
+- `PiperTTS`, a LiveKit Agents text-to-speech plugin that runs Piper on the local CPU (#1)
+
+### Changed
+- The web panel loads the LiveKit browser client from `web/vendor/`, fetched by `scripts/setup.sh`, so it opens with no internet (#1)

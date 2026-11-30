@@ -56,7 +56,7 @@
 <body>
 <header>
   <h1>jvscribe + LiveKit</h1>
-  <p>Agente de voz em português. O reconhecimento de fala roda na CPU desta máquina, sem enviar o áudio para a nuvem.</p>
+  <p id="tagline">Agente de voz em português. O reconhecimento de fala roda na CPU desta máquina, sem enviar o áudio para a nuvem.</p>
   <span id="status">desconectado</span>
   <button id="toggle">Conversar</button>
 </header>
@@ -67,7 +67,7 @@
       <div class="live" id="live"><span class="empty">Clique em Conversar e fale.</span></div>
     </section>
     <section>
-      <h2>Mesmo áudio, dois reconhecedores</h2>
+      <h2 id="pairs-title">Mesmo áudio, dois reconhecedores</h2>
       <div id="pairs"><div class="empty">A comparação aparece depois da primeira frase.</div></div>
     </section>
   </div>
@@ -77,7 +77,7 @@
   </section>
 </main>
 <footer id="models"></footer>
-<script src="https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js"></script>
+<script src="/vendor/livekit-client.umd.js"></script>
 <script>
 const { Room, RoomEvent, Track } = LivekitClient;
 const PANEL_TOPIC = "jvscribe-panel";
@@ -98,6 +98,7 @@ function clearPlaceholder(container) {
 }
 
 let room = null;
+let cloudComparison = true;
 const openPairs = [];
 
 function showTranscript(message) {
@@ -116,10 +117,12 @@ function showTranscript(message) {
       local.append(node("div", "meta",
         `${seconds(message.audio_seconds)} de áudio decodificados em ${seconds(message.decode_seconds)} (${speed}x tempo real)`));
     }
+    pair.append(local);
+    el("pairs").prepend(pair);
+    if (!cloudComparison) { pair.style.gridTemplateColumns = "1fr"; return; }
     const cloud = node("div");
     cloud.append(node("div", "tag cloud", "OpenAI, nuvem"), node("div", "empty", "aguardando…"));
-    pair.append(local, cloud);
-    el("pairs").prepend(pair);
+    pair.append(cloud);
     openPairs.push({ cloud, at: message.at });
     return;
   }
@@ -167,7 +170,15 @@ function onData(payload, _participant, _kind, topic) {
   if (message.type === "transcript") showTranscript(message);
   else if (message.type === "turn") showTurn(message);
   else if (message.type === "models") {
-    el("models").textContent = `Reconhecimento local: ${message.local}. Comparação na nuvem: ${message.cloud}. As barras vão até ${BAR_SCALE_SECONDS} s.`;
+    cloudComparison = message.cloud != null;
+    const comparison = cloudComparison ? `Comparação na nuvem: ${message.cloud}.` : "Sem comparação na nuvem.";
+    el("models").textContent = `Reconhecimento: ${message.local}. Resposta: ${message.llm}. Voz: ${message.tts}. ${comparison} As barras vão até ${BAR_SCALE_SECONDS} s.`;
+    if (message.stack === "local") {
+      el("tagline").textContent = "Agente de voz em português. Reconhecimento, resposta e voz rodam na CPU desta máquina, sem chave de API e sem internet.";
+      el("pairs-title").textContent = "O que o reconhecedor entendeu";
+      const waiting = el("pairs").querySelector(":scope > .empty");
+      if (waiting) waiting.textContent = "Cada frase aparece aqui com o tempo de decodificação.";
+    }
   } else if (message.type === "comparison_error") {
     el("status").textContent = "comparação com a nuvem parou: " + message.error;
   }

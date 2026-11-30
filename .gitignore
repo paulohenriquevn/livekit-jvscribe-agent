@@ -1,6 +1,7 @@
 .venv/
 .vendor/
 .bin/
+web/vendor/
 .env
 __pycache__/
 .pytest_cache/
