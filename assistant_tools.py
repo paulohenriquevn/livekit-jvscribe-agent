@@ -25,6 +25,8 @@ WIKIPEDIA_URL = "https://pt.wikipedia.org/w/api.php"
 WEB_ENGINES = ("yahoo", "bing")
 SEARCH_RESULTS = 4
 NEWS_RESULTS = 5
+# Shorter than a web snippet: five items are read by the LLM before it says the first word.
+NEWS_SNIPPET_CHARACTERS = 120
 FORECAST_DAYS = 3
 DAY_NAMES = ("Hoje", "Amanhã", "Depois de amanhã")
 
@@ -229,7 +231,7 @@ def describe_news(results: list[dict[str, str]]) -> str:
         return "A busca não trouxe resultados."
     return "\n".join(
         f"Notícia {position} ({result.get('source') or 'fonte não informada'}): "
-        f"{result['title']}. {(result.get('body') or '')[:SNIPPET_CHARACTERS]}"
+        f"{result['title']}. {(result.get('body') or '')[:NEWS_SNIPPET_CHARACTERS]}"
         for position, result in enumerate(results, start=1)
     )
 

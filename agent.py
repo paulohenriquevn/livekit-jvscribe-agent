@@ -31,6 +31,7 @@ from dotenv import load_dotenv
 from livekit import rtc
 from livekit.agents import (
     Agent,
+    APIConnectOptions,
     AgentServer,
     AgentSession,
     JobContext,
@@ -42,6 +43,7 @@ from livekit.agents import (
     llm,
     stt,
 )
+from livekit.agents.voice.agent_session import SessionConnectOptions
 from livekit.agents.voice.events import (
     AgentStateChangedEvent,
     ConversationItemAddedEvent,
@@ -241,7 +243,9 @@ class Assistant(Agent):
         chat_ctx.add_message(role="assistant", content=greeting)
         chat_ctx.add_message(role="user", content="oi")
         try:
-            async with self.session.llm.chat(chat_ctx=chat_ctx, tools=self.tools) as stream:
+            async with self.session.llm.chat(
+                chat_ctx=chat_ctx, tools=self.tools, conn_options=LOCAL_LLM_CONNECT
+            ) as stream:
                 async for _ in stream:
                     break
         except Exception:
@@ -453,7 +457,23 @@ def prewarm(proc: JobProcess) -> None:
         proc.userdata["tts"] = PiperTTS(voice=os.environ.get("PIPER_VOICE", DEFAULT_VOICE))
 
 
-server = AgentServer(setup_fnc=prewarm)
+# A local LLM server answers one request at a time and reads a long prompt slowly on a busy CPU.
+# The default 10 s limit with three retries made it worse: each retry queued behind the request
+# the client had given up on.
+LOCAL_LLM_CONNECT = APIConnectOptions(max_retry=0, timeout=60.0)
+
+
+def always_available() -> float:
+    """Load reported to the LiveKit server, which stops sending rooms to a busy worker.
+
+    The default is the CPU use of the whole machine. This demo is one worker for one room on a
+    machine that also runs the LLM, so with the CPU busy the server answered "no servers
+    available" and nobody joined the room.
+    """
+    return 0.0
+
+
+server = AgentServer(setup_fnc=prewarm, load_fnc=always_available)
 
 
 @server.rtc_session()
@@ -474,7 +494,9 @@ async def entrypoint(ctx: JobContext) -> None:
     cloud: CloudTranscriber | None = None
     cloud_model: str | None = None
     fixed_greeting: str | None = None
+    connect = SessionConnectOptions()
     if voice_stack() == LOCAL_STACK:
+        connect = SessionConnectOptions(llm_conn_options=LOCAL_LLM_CONNECT)
         llm_model = os.environ.get("LOCAL_LLM_MODEL", LOCAL_LLM_MODEL)
         # The local server checks no key, but the client refuses to start without one.
         answer_llm = openai.LLM(
@@ -503,6 +525,7 @@ async def entrypoint(ctx: JobContext) -> None:
         llm=answer_llm,
         tts=speech,
         vad=vad,
+        conn_options=connect,
         # Both choices keep the turn logic on this machine: the default interruption model
         # is a LiveKit Cloud service, which a local server cannot reach.
         turn_handling={"turn_detection": "vad", "interruption": {"mode": "vad"}},
