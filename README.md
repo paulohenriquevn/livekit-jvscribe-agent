@@ -91,7 +91,7 @@ sentences.
 
 On an Intel Core i7-1355U laptop, 2026-11-30, LiveKit Agents 1.9.0 and livekit-server 1.13.11:
 
-- `uv run pytest` passes 81 tests. Ten of them run the real model on a FLEURS pt_br utterance
+- `uv run pytest` passes 84 tests. Ten of them run the real model on a FLEURS pt_br utterance
   through the LiveKit streaming interface, including 48 kHz input, silence and speech that is
   never flushed, and three synthesize speech with the real Piper voice.
 - The same utterance played into a room reached the panel as interim and final jvscribe
@@ -167,6 +167,15 @@ a WER of 15.99% on FLEURS pt_br `test[0:100]` (2,552 words, greedy CTC).
 - A city said with a Brazilian state abbreviation is looked up in Brazil only, and when no city
   of that name is in that state the agent says it did not find it. Without the abbreviation, the
   most populous place of that name is used, which can be in another country.
+- A web search that takes more than 2.5 s goes on in the background, with LiveKit async tools:
+  the agent says it is searching, the person can keep talking, and the result is spoken when it
+  arrives. Asking for the same search again while it runs starts no second one. A faster search
+  is answered directly. In one conversation on the `openai` stack with the search always in the
+  background, the agent said "Estou buscando as últimas notícias de tecnologia, já volto com a
+  resposta" and then started the news; the search itself had taken 1.15 s, which is why the
+  2.5 s wait exists. With the wait, the same question was answered directly 4.2 s after it
+  ended. Not checked yet: a search slow enough to go to the background in a real conversation,
+  and the `local` stack.
 - The web search has no official source. At most three news items are read out, and a result
   whose snippet is a cookie notice is dropped. News come from the `ddgs` news search, web results from
   the Yahoo and Bing engines of `ddgs`, which answer an unofficial client, and the Wikipedia API

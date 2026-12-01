@@ -38,6 +38,7 @@ from livekit.agents import (
     JobContext,
     JobProcess,
     ModelSettings,
+    RunContext,
     ToolError,
     cli,
     function_tool,
@@ -50,6 +51,7 @@ from livekit.agents.voice.events import (
     ConversationItemAddedEvent,
 )
 from livekit.agents.voice.io import TimedString
+from livekit.agents.voice.tool_executor import ToolHandlingOptions
 from livekit.plugins import openai, silero
 
 import assistant_tools
@@ -78,6 +80,38 @@ LOCAL_HISTORY_ITEMS = 12
 # Loading the models took 29 s on a busy laptop and downloads them on the first run. The
 # default of 10 s kills the process, and then nobody joins the room.
 MODEL_LOADING_TIMEOUT_SECONDS = 300.0
+
+# A web search that takes longer than SEARCH_GRACE_SECONDS goes on in the background (LiveKit
+# async tools): its progress update hands the turn back, the agent says it is searching,
+# and the result is spoken when it arrives. A faster one is answered directly, because
+# saying "I am searching" takes the LLM and the TTS longer than the search took. The other
+# lookups answer in about a second and never go to the background.
+SEARCH_GRACE_SECONDS = 2.5
+SEARCH_STARTED = "buscando na web por {query}"
+SEARCH_STILL_RUNNING = "Ainda estou buscando, só mais um instante."
+SEARCH_FILLER_DELAY_SECONDS = 4.0
+SEARCH_FILLER_INTERVAL_SECONDS = 8.0
+SEARCH_FILLER_MAX = 2
+
+# What the LLM reads around a background lookup, in the language it answers in.
+TOOL_HANDLING: ToolHandlingOptions = {
+    "async_options": {
+        "update_template": (
+            "A ferramenta `{function_name}` avisou: {message}.\n"
+            "A consulta ainda não terminou. Diga em uma frase curta que está buscando e que "
+            "já volta com a resposta. Não invente nenhum resultado."
+        ),
+        "reply_at_tail_template": (
+            "Chegou o resultado da consulta que estava em andamento. Responda agora com ele, "
+            "seguindo a orientação que veio junto do resultado."
+        ),
+        "reply_maybe_covered_template": (
+            "Chegou o resultado de uma consulta que estava em andamento. Se você já disse tudo "
+            "o que ele traz, não responda nada. Senão, diga só o que falta, seguindo a "
+            "orientação que veio junto do resultado."
+        ),
+    }
+}
 CLOUD_SOURCE = "openai"
 
 VOICE_STACK_VAR = "VOICE_STACK"
@@ -483,14 +517,33 @@ class Assistant(Agent):
         rate = assistant_tools.exchange_rate(currency)
         return await self._use_tool("câmbio", currency, rate, "value")
 
-    @function_tool
-    async def search_web(self, query: str) -> str:
+    # A second call with the same query while the first one runs is answered with a note
+    # that it is already running. The tool is not cancellable: that would show the LLM two
+    # more tools, and a search ends by itself in at most four engine timeouts.
+    @function_tool(on_duplicate="reject", duplicate_scope="name_and_args")
+    async def search_web(self, ctx: RunContext, query: str) -> str:
         """Busca na web notícias, fatos atuais, pessoas, e a documentação de tecnologias e produtos.
 
         Args:
             query: termos da busca, por exemplo "últimas notícias do Brasil hoje" ou "NestJS documentação oficial o que é".
         """
-        return await self._use_tool("busca na web", query, assistant_tools.search_web(query))
+        search = asyncio.ensure_future(
+            self._use_tool("busca na web", query, assistant_tools.search_web(query))
+        )
+        try:
+            await asyncio.wait({search}, timeout=SEARCH_GRACE_SECONDS)
+            if search.done():
+                return search.result()
+            await ctx.update(SEARCH_STARTED.format(query=query))
+            async with ctx.with_filler(
+                SEARCH_STILL_RUNNING,
+                delay=SEARCH_FILLER_DELAY_SECONDS,
+                interval=SEARCH_FILLER_INTERVAL_SECONDS,
+                max_steps=SEARCH_FILLER_MAX,
+            ):
+                return await search
+        finally:
+            search.cancel()
 
     async def transcription_node(
         self, text: AsyncIterable[str | TimedString], model_settings: ModelSettings
@@ -620,6 +673,7 @@ async def entrypoint(ctx: JobContext) -> None:
         # Both choices keep the turn logic on this machine: the default interruption model
         # is a LiveKit Cloud service, which a local server cannot reach.
         turn_handling={"turn_detection": "vad", "interruption": {"mode": "vad"}},
+        tool_handling=TOOL_HANDLING,
     )
 
     @session.on("conversation_item_added")

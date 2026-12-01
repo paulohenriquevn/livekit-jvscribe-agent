@@ -13,6 +13,7 @@
 - `PiperTTS`, a LiveKit Agents text-to-speech plugin that runs Piper on the local CPU (#1)
 - The agent looks up the current time, the weather, an exchange rate and the web through tools, and the panel lists each lookup (#1)
 - The agent takes short spoken commands and answers in a few short sentences: "notícias" returns up to three news items in one sentence each, "tempo em SP" the conditions now plus today and tomorrow, and "o que é NestJS" a direct answer in up to two sentences (#1)
+- A web search that takes more than 2.5 s goes on in the background: the agent says it is searching, keeps listening and speaks the result when it arrives (#1)
 - The weather lookup accepts a Brazilian state abbreviation after the city or alone, where it means the state capital, and ignores "Brasil" at the end (#1)
 - `FINAL_STT_MODEL` makes a local Whisper model transcribe each finished utterance of up to 28 s again, and `FasterWhisperSTT` wraps faster-whisper as a LiveKit Agents plugin (#1)
 - `AGENT_TIMEZONE` sets the time zone of the time lookup, and a name that is not an IANA time zone stops the agent at start (#1)
