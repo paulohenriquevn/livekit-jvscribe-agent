@@ -7,14 +7,19 @@ answer. None of the services needs an API key.
 from __future__ import annotations
 
 import asyncio
+import logging
+import math
 import re
 import socket
 import unicodedata
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import aiohttp
+
+logger = logging.getLogger("jvscribe-agent.tools")
 
 USER_AGENT = "livekit-jvscribe-agent"
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=8)
@@ -23,10 +28,23 @@ FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 EXCHANGE_URL = "https://api.frankfurter.dev/v1/latest"
 WIKIPEDIA_URL = "https://pt.wikipedia.org/w/api.php"
 WEB_ENGINES = ("yahoo", "bing")
+# Seconds one engine gets per request before the next one is tried.
+SEARCH_ENGINE_TIMEOUT = 5
 SEARCH_RESULTS = 4
+# Five are fetched so that three are left after the unusable ones are dropped.
 NEWS_RESULTS = 5
-# Shorter than a web snippet: five items are read by the LLM before it says the first word.
+NEWS_SPOKEN = 3
+# Shorter than a web snippet: every item is read by the LLM before it says the first word.
 NEWS_SNIPPET_CHARACTERS = 120
+# A news page indexed with its cookie notice as the snippet says nothing. Only these phrases
+# count, in the part of the snippet that would be read: a story about cookies is still news.
+COOKIE_NOTICE_PHRASES = (
+    "cookies operacionais", "cookies tecnicos", "cookies essenciais", "cookies necessarios",
+    "cookies sao usados", "usa cookies", "usamos cookies", "utiliza cookies",
+    "utilizamos cookies", "politica de cookies", "aceitar cookies", "aceitar os cookies",
+)  # fmt: skip
+NEWS_KIND = "news"
+WEB_KIND = "web"
 FORECAST_DAYS = 3
 DAY_NAMES = ("Hoje", "Amanhã", "Depois de amanhã")
 
@@ -46,6 +64,9 @@ STATES = {
     "SP": ("São Paulo", "São Paulo"), "SE": ("Sergipe", "Aracaju"), "TO": ("Tocantins", "Palmas"),
 }  # fmt: skip
 SNIPPET_CHARACTERS = 220
+# Names people say that the geocoding service only knows by another spelling: asked for
+# "Nova York" it returned one place, Nova Iorque in Maranhão.
+SPOKEN_PLACE_NAMES = {"nova york": "Nova Iorque"}
 
 WEEKDAYS = [
     "segunda-feira",
@@ -72,9 +93,10 @@ WEATHER_CODES = {
     95: "trovoadas", 96: "trovoadas com granizo", 99: "trovoadas com granizo forte",
 }  # fmt: skip
 
+# Only currencies the exchange rate service quotes: it answers 404 for the Argentine peso.
 CURRENCY_NAMES = {
-    "USD": "dólar", "EUR": "euro", "GBP": "libra", "ARS": "peso argentino", "JPY": "iene",
-    "BRL": "real", "CAD": "dólar canadense", "CHF": "franco suíço", "CNY": "yuan",
+    "USD": "Um dólar", "EUR": "Um euro", "GBP": "Uma libra", "JPY": "Um iene",
+    "BRL": "Um real", "CAD": "Um dólar canadense", "CHF": "Um franco suíço", "CNY": "Um yuan",
 }  # fmt: skip
 
 
@@ -84,6 +106,18 @@ class PlaceNotFoundError(LookupError):
 
 class UnknownCurrencyError(LookupError):
     """The exchange rate service has no rate for that currency code."""
+
+
+class NoUsableResultsError(LookupError):
+    """A search engine answered, and nothing it returned can be read out."""
+
+
+@dataclass(frozen=True)
+class SearchAnswer:
+    """The text of a search and where it came from, `NEWS_KIND` or `WEB_KIND`."""
+
+    text: str
+    kind: str
 
 
 def describe_time(now: datetime) -> str:
@@ -117,12 +151,20 @@ def describe_weather(place: dict[str, Any], forecast: dict[str, Any]) -> str:
     return " ".join([now, *days])
 
 
+def spoken_reais(rate: float) -> str:
+    """The rate with two decimals, or two significant digits when it is under ten centavos.
+
+    Two decimals turn one yen, 0.0348 reais, into "0,03", 14% off, and one won into "0,00".
+    """
+    decimals = 2 if rate >= 0.1 or rate <= 0 else 1 - math.floor(math.log10(rate))
+    return f"{rate:.{decimals}f}".replace(".", ",")
+
+
 def describe_rate(currency: str, rate: float, quoted_on: str) -> str:
-    name = CURRENCY_NAMES.get(currency, currency)
-    reais = f"{rate:.2f}".replace(".", ",")
+    one_unit = CURRENCY_NAMES.get(currency, f"Um {currency}")
     day = date.fromisoformat(quoted_on)
     return (
-        f"Um {name} vale {reais} reais, na cotação de referência "
+        f"{one_unit} vale {spoken_reais(rate)} reais, na cotação de referência "
         f"de {day.day} de {MONTHS[day.month - 1]}."
     )
 
@@ -136,17 +178,26 @@ def describe_results(results: list[dict[str, str]]) -> str:
     )
 
 
-async def _get_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
-    headers = {"User-Agent": USER_AGENT}
+def _new_session() -> aiohttp.ClientSession:
     # IPv4 only: on a host with an IPv6 address and no IPv6 route to the service, the connection
     # attempt uses up the whole timeout before IPv4 is tried.
-    connector = aiohttp.TCPConnector(family=socket.AF_INET)
-    async with aiohttp.ClientSession(
-        timeout=REQUEST_TIMEOUT, headers=headers, connector=connector
-    ) as session:
-        async with session.get(url, params=params) as response:
-            response.raise_for_status()
-            return await response.json()
+    return aiohttp.ClientSession(
+        timeout=REQUEST_TIMEOUT,
+        headers={"User-Agent": USER_AGENT},
+        connector=aiohttp.TCPConnector(family=socket.AF_INET),
+    )
+
+
+async def _get_json(
+    url: str, params: dict[str, Any], session: aiohttp.ClientSession | None = None
+) -> dict[str, Any]:
+    """One GET. Pass `session` to reuse its connection across requests to the same host."""
+    if session is None:
+        async with _new_session() as own_session:
+            return await _get_json(url, params, own_session)
+    async with session.get(url, params=params) as response:
+        response.raise_for_status()
+        return await response.json()
 
 
 def _folded(text: str) -> str:
@@ -156,23 +207,41 @@ def _folded(text: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9 ]", " ", plain).split())
 
 
-def choose_place(candidates: list[dict[str, Any]], region_hint: str) -> dict[str, Any]:
-    """The candidate whose state or country matches the hint, else the first, most populous one."""
+def choose_place(
+    candidates: list[dict[str, Any]], region_hint: str, *, must_match: bool = False
+) -> dict[str, Any]:
+    """The candidate whose state or country is the hint, else the first, most populous one.
+
+    The hint has to name the region whole: matching a part of it sent "PA" (Pará) to Paraguay
+    and "MT" to Mato Grosso do Sul. With `must_match`, no match raises `PlaceNotFoundError`
+    instead of answering about a place in another region.
+    """
     hint = _folded(region_hint)
     if hint:
-        for candidate in candidates:
-            regions = (_folded(candidate.get(key) or "") for key in ("admin1", "country"))
-            if any(region and (region in hint or hint in region) for region in regions):
-                return candidate
+        # The state decides before the country, and the whole hint before a part of it: the
+        # hint may carry more than the region, as in "Paraná Brasil".
+        for key in ("admin1", "country"):
+            for candidate in candidates:
+                if _folded(candidate.get(key) or "") == hint:
+                    return candidate
+        for key in ("admin1", "country"):
+            for candidate in candidates:
+                region = _folded(candidate.get(key) or "")
+                if region and f" {region} " in f" {hint} ":
+                    return candidate
+        if must_match:
+            raise PlaceNotFoundError(f"no place among the candidates is in {region_hint!r}")
     return candidates[0]
 
 
 async def find_place(spoken: str) -> dict[str, Any]:
-    """Resolves a place as people say it, such as "Bom Sucesso Minas Gerais".
+    """Resolves a place as people say it, such as "Bom Sucesso MG" or "Bom Sucesso Minas Gerais".
 
     The geocoding service matches the city name alone, so a name followed by its state finds
-    nothing. The words are tried as a city name from the longest prefix to the shortest, and
-    the words left over pick among cities that share the name.
+    nothing. A Brazilian state abbreviation at the end says where the city name stops: one
+    request for the city, in Brazil, and the state picks among the homonyms. Without one, the
+    words are tried as a city name from the longest prefix to the shortest, and the words left
+    over pick among cities that share the name.
     """
     words = re.sub(r"[,;/-]", " ", spoken).split()
     while len(words) > 1 and _folded(words[-1]) in ("brasil", "brazil"):
@@ -180,16 +249,25 @@ async def find_place(spoken: str) -> dict[str, Any]:
     if not words:
         raise PlaceNotFoundError(f"no place named {spoken!r}")
     state = STATES.get(words[-1].upper())
-    if state and len(words) == 1:
+    if state:
+        state_name, capital = state
         # A state alone means its capital, the usual sense of "tempo em SP".
-        words = [*state[1].split(), *state[0].split()]
-    elif state:
-        words = [*words[:-1], *state[0].split()]
-    for size in range(len(words), 0, -1):
-        name, region_hint = " ".join(words[:size]), " ".join(words[size:])
-        found = await _get_json(GEOCODING_URL, {"name": name, "count": 10, "language": "pt"})
-        if found.get("results"):
-            return choose_place(found["results"], region_hint)
+        city = " ".join(words[:-1]) or capital
+        found = await _get_json(
+            GEOCODING_URL, {"name": city, "count": 20, "language": "pt", "countryCode": "BR"}
+        )
+        if not found.get("results"):
+            raise PlaceNotFoundError(f"no place named {city!r} in Brazil")
+        return choose_place(found["results"], state_name, must_match=True)
+    words = SPOKEN_PLACE_NAMES.get(_folded(" ".join(words)), " ".join(words)).split()
+    async with _new_session() as session:
+        for size in range(len(words), 0, -1):
+            name, region_hint = " ".join(words[:size]), " ".join(words[size:])
+            found = await _get_json(
+                GEOCODING_URL, {"name": name, "count": 10, "language": "pt"}, session
+            )
+            if found.get("results"):
+                return choose_place(found["results"], region_hint)
     raise PlaceNotFoundError(f"no place named {spoken!r}")
 
 
@@ -226,15 +304,25 @@ def asks_for_news(query: str) -> bool:
     return "noticia" in _folded(query)
 
 
+def is_cookie_notice(result: dict[str, str]) -> bool:
+    snippet = _folded((result.get("body") or "")[:NEWS_SNIPPET_CHARACTERS])
+    return any(phrase in snippet for phrase in COOKIE_NOTICE_PHRASES)
+
+
+def spoken_news(results: list[dict[str, str]]) -> list[dict[str, str]]:
+    """The first `NEWS_SPOKEN` results worth reading out."""
+    return [result for result in results if not is_cookie_notice(result)][:NEWS_SPOKEN]
+
+
 def describe_news(results: list[dict[str, str]]) -> str:
-    # Some news pages are indexed with their cookie notice as the snippet, which says nothing.
-    results = [result for result in results if "cookie" not in (result.get("body") or "").lower()]
-    if not results:
+    """The results of `spoken_news`, one per line. The count is cut here, not by the LLM."""
+    items = spoken_news(results)
+    if not items:
         return "A busca não trouxe resultados."
     return "\n".join(
         f"Notícia {position} ({result.get('source') or 'fonte não informada'}): "
         f"{result['title']}. {(result.get('body') or '')[:NEWS_SNIPPET_CHARACTERS]}"
-        for position, result in enumerate(results, start=1)
+        for position, result in enumerate(items, start=1)
     )
 
 
@@ -261,27 +349,34 @@ async def search_wikipedia(query: str) -> str:
     return describe_wikipedia(found["query"]["search"])
 
 
-async def search_web(query: str) -> str:
+async def search_web(query: str) -> SearchAnswer:
     """Titles and snippets of the first results for `query`, from news when it asks for news.
 
     Web results come from engines that answer an unofficial client: from a server they returned
     nothing for one query in four. So the engines are tried in order of how often they answered,
-    and the Wikipedia API, which is official and needs no key, is the last resort.
+    and the Wikipedia API, which is official and needs no key, is the last resort. The answer
+    says which kind of result it holds, because a query for news can end in web results.
     """
     from ddgs import DDGS
     from ddgs.exceptions import DDGSException
 
     def search(kind: str) -> str:
-        if kind == "news":
-            return describe_news(DDGS().news(query, region="br-pt", max_results=NEWS_RESULTS))
+        client = DDGS(timeout=SEARCH_ENGINE_TIMEOUT)
+        if kind == NEWS_KIND:
+            results = client.news(query, region="br-pt", max_results=NEWS_RESULTS)
+            if not spoken_news(results):
+                raise NoUsableResultsError(f"no readable news among {len(results)} results")
+            return describe_news(results)
         return describe_results(
-            DDGS().text(query, region="br-pt", max_results=SEARCH_RESULTS, backend=kind)
+            client.text(query, region="br-pt", max_results=SEARCH_RESULTS, backend=kind)
         )
 
-    kinds = ("news", *WEB_ENGINES) if asks_for_news(query) else WEB_ENGINES
+    kinds = (NEWS_KIND, *WEB_ENGINES) if asks_for_news(query) else WEB_ENGINES
     for kind in kinds:
         try:
-            return await asyncio.to_thread(search, kind)
-        except DDGSException:
+            text = await asyncio.to_thread(search, kind)
+        except (DDGSException, NoUsableResultsError) as error:
+            logger.warning("search %r gave nothing for %r, trying the next: %s", kind, query, error)
             continue
-    return await search_wikipedia(query)
+        return SearchAnswer(text, NEWS_KIND if kind == NEWS_KIND else WEB_KIND)
+    return SearchAnswer(await search_wikipedia(query), WEB_KIND)

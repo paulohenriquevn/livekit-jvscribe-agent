@@ -10,15 +10,20 @@ past calls and their results go back to the model as ordinary messages.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncIterable, AsyncIterator
 from typing import Any
 
 from livekit.agents import llm, utils
 
+logger = logging.getLogger("jvscribe-agent.tool-text")
+
 CALL_OPEN = "<|tool_call>"
 CALL_CLOSE = "<tool_call|>"
 STRING_QUOTE = '<|"|>'
 RESULT_PREFIX = "Resultado da ferramenta"
+# Spoken when the model writes a call that cannot be read, so the turn does not end in silence.
+MALFORMED_CALL_REPLY = "Não consegui fazer essa consulta. Pode repetir o pedido?"
 
 
 class ToolCallSyntaxError(ValueError):
@@ -52,13 +57,15 @@ class _Reader:
         return self.text[start : self.position].strip()
 
     def value(self) -> Any:
-        if self.take(STRING_QUOTE):
-            end = self.text.find(STRING_QUOTE, self.position)
-            if end < 0:
-                raise self.fail(f"closing {STRING_QUOTE}")
-            string = self.text[self.position : end]
-            self.position = end + len(STRING_QUOTE)
-            return string
+        # The model's own string quote, or the ordinary one it falls back to at times.
+        for quote in (STRING_QUOTE, '"'):
+            if self.take(quote):
+                end = self.text.find(quote, self.position)
+                if end < 0:
+                    raise self.fail(f"closing {quote}")
+                string = self.text[self.position : end]
+                self.position = end + len(quote)
+                return string
         if self.take("{"):
             return self.mapping()
         if self.take("["):
@@ -100,8 +107,8 @@ def parse_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
         name = reader.until("{")
         if not name:
             raise reader.fail("a tool name")
-        reader.expect("{")
-        calls.append((name, reader.mapping()))
+        # A call with no arguments is sometimes written without its braces.
+        calls.append((name, reader.mapping() if reader.take("{") else {}))
     return calls
 
 
@@ -120,8 +127,18 @@ def render_tool_call(name: str, arguments: dict[str, Any]) -> str:
     return f"{CALL_OPEN}call:{name}{render(arguments)}{CALL_CLOSE}"
 
 
-def tool_history_as_text(chat_ctx: llm.ChatContext) -> llm.ChatContext:
-    """A copy of the conversation where tool calls and results are plain messages."""
+def tool_history_as_text(
+    chat_ctx: llm.ChatContext, *, max_items: int | None = None
+) -> llm.ChatContext:
+    """A copy of the conversation where tool calls and results are plain messages.
+
+    Args:
+        max_items: keeps the instructions and only the last items of the conversation. A local
+            server has a fixed context, and every request fails once the conversation is longer
+            than it. A call is never kept without the request that led to it.
+    """
+    if max_items is not None:
+        chat_ctx = chat_ctx.copy().truncate(max_items=max_items)
     flattened = llm.ChatContext.empty()
     for item in chat_ctx.items:
         if item.type == "function_call":
@@ -136,43 +153,85 @@ def tool_history_as_text(chat_ctx: llm.ChatContext) -> llm.ChatContext:
     return flattened
 
 
+def _as_text(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+
+def _possible_call_start(text: str) -> int:
+    """Length of the end of `text` that may be the beginning of `<|tool_call>`."""
+    for length in range(min(len(text), len(CALL_OPEN) - 1), 0, -1):
+        if CALL_OPEN.startswith(text[-length:]):
+            return length
+    return 0
+
+
 async def tool_calls_from_text(
     chunks: AsyncIterable[llm.ChatChunk | str | Any],
+    *,
+    string_arguments: bool = False,
+    malformed_reply: str = MALFORMED_CALL_REPLY,
 ) -> AsyncIterator[llm.ChatChunk | str | Any]:
-    """Passes an LLM stream through, turning an answer written as tool calls into tool calls.
+    """Passes an LLM stream through, turning the tool calls written in it into tool calls.
 
-    Only the first characters are held back, until they can no longer be the start of
-    `<|tool_call>`, so a spoken answer is not delayed.
+    Text is passed on as it arrives, except an ending that may be the start of `<|tool_call>`,
+    so a spoken answer is not delayed. From the first `<|tool_call>` on, nothing is spoken:
+    the calls may come after a sentence such as "Vou verificar.", and their markup must not
+    reach the text-to-speech. A call that cannot be read becomes `malformed_reply`, spoken.
+
+    Args:
+        string_arguments: every tool argument is a string, so a number or a boolean the model
+            wrote without quotes is passed as its text instead of failing the tool's validation.
     """
-    held = ""
-    deciding = True
+
+    def spoken(text: str, chunk_id: str) -> llm.ChatChunk:
+        return llm.ChatChunk(id=chunk_id, delta=llm.ChoiceDelta(role="assistant", content=text))
+
+    pending = ""
+    call_text: str | None = None
+    said_something = False
     last_id = ""
     async for chunk in chunks:
         content = chunk.delta.content if isinstance(chunk, llm.ChatChunk) and chunk.delta else None
-        if not deciding or not content:
-            # Text after the decision, and chunks that carry no text (token usage).
+        if not content:
+            # Chunks that carry no text, such as token usage.
             yield chunk
             continue
         last_id = chunk.id
-        held += content
-        start = held.lstrip()
-        if start.startswith(CALL_OPEN) or CALL_OPEN.startswith(start):
+        if call_text is not None:
+            call_text += content
             continue
-        deciding = False
-        yield llm.ChatChunk(id=chunk.id, delta=llm.ChoiceDelta(role="assistant", content=held))
-        held = ""
+        pending += content
+        call_at = pending.find(CALL_OPEN)
+        if call_at >= 0:
+            ready, call_text, pending = pending[:call_at], pending[call_at:], ""
+        else:
+            held = _possible_call_start(pending)
+            ready, pending = pending[: len(pending) - held], pending[len(pending) - held :]
+        if not said_something and not ready.strip():
+            # White space before a call is not an answer.
+            pending = ready + pending if call_text is None else pending
+            continue
+        said_something = True
+        yield spoken(ready, chunk.id)
 
-    if not held:
+    if call_text is None:
+        if pending:
+            yield spoken(pending, last_id)
         return
-    if not held.lstrip().startswith(CALL_OPEN):
-        yield llm.ChatChunk(id=last_id, delta=llm.ChoiceDelta(role="assistant", content=held))
+    try:
+        parsed = parse_tool_calls(call_text)
+    except ToolCallSyntaxError:
+        logger.exception("the model wrote a tool call that cannot be read")
+        yield spoken(malformed_reply, last_id)
         return
+    if string_arguments:
+        parsed = [(name, {key: _as_text(value) for key, value in arguments.items()}) for name, arguments in parsed]
     calls = [
         llm.FunctionToolCall(
             name=name,
             arguments=json.dumps(arguments, ensure_ascii=False),
             call_id=utils.shortuuid("call_"),
         )
-        for name, arguments in parse_tool_calls(held)
+        for name, arguments in parsed
     ]
     yield llm.ChatChunk(id=last_id, delta=llm.ChoiceDelta(role="assistant", tool_calls=calls))

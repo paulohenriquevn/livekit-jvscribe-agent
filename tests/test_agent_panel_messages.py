@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-
 from livekit import rtc
 from livekit.agents import llm, stt
 from livekit.agents.voice.events import ConversationItemAddedEvent
 from livekit.plugins import silero
 
 import agent
+import assistant_tools
 from agent import CloudTranscriber, turn_metrics
 
 
@@ -164,3 +164,93 @@ async def test_streaming_transcript_is_kept_when_the_second_transcription_fails_
         event = await assistant._refined(streaming_final("tempo em luyânia"), SILENCE)
 
         assert event.alternatives[0].text == "tempo em luyânia"
+
+
+def frames_of(seconds: float) -> list[rtc.AudioFrame]:
+    """Silent 20 ms frames adding up to `seconds`."""
+    return [rtc.AudioFrame(bytes(640), 16000, 1, 320) for _ in range(round(seconds / 0.02))]
+
+
+def seconds_of(frames: list[rtc.AudioFrame]) -> float:
+    return sum(frame.duration for frame in frames)
+
+
+def test_a_short_utterance_after_a_long_silence_is_kept_without_the_silence():
+    audio = agent.UtteranceAudio(preroll_seconds=2.0, max_seconds=28.0)
+    for frame in frames_of(30.0):
+        audio.push(frame)
+
+    audio.speech_started()
+    for frame in frames_of(1.0):
+        audio.push(frame)
+
+    assert seconds_of(audio.take()) == pytest.approx(3.0, abs=0.05)
+
+
+def test_an_utterance_longer_than_the_limit_is_not_handed_over_without_its_start():
+    audio = agent.UtteranceAudio(preroll_seconds=2.0, max_seconds=28.0)
+    audio.speech_started()
+    for frame in frames_of(30.0):
+        audio.push(frame)
+
+    assert audio.take() is None
+
+
+def test_after_a_dropped_utterance_the_next_one_is_handed_over():
+    audio = agent.UtteranceAudio(preroll_seconds=2.0, max_seconds=5.0)
+    audio.speech_started()
+    for frame in frames_of(6.0):
+        audio.push(frame)
+    audio.take()
+
+    audio.speech_started()
+    for frame in frames_of(1.0):
+        audio.push(frame)
+
+    assert seconds_of(audio.take()) == pytest.approx(1.0)
+
+
+async def found(result):
+    return result
+
+
+async def test_a_news_query_answered_with_web_results_gets_the_web_guide():
+    assistant = agent.Assistant(cloud=None, publish=lambda m: None)
+    web = assistant_tools.SearchAnswer("1. Portal: texto", assistant_tools.WEB_KIND)
+
+    told = await assistant._use_tool("busca na web", "notícias de tecnologia", found(web))
+
+    assert told == "1. Portal: texto\n\n" + agent.ANSWER_GUIDES[assistant_tools.WEB_KIND]
+
+
+async def test_a_lookup_that_fails_is_reported_to_the_panel_and_to_the_llm():
+    sent = []
+    assistant = agent.Assistant(cloud=None, publish=sent.append)
+
+    async def not_found():
+        raise assistant_tools.PlaceNotFoundError("no place named 'Xyz'")
+
+    with pytest.raises(agent.ToolError, match="Não encontrei: Xyz"):
+        await assistant._use_tool("clima", "Xyz", not_found(), "weather")
+
+    assert [(m["event"], m.get("error")) for m in sent] == [
+        ("start", None),
+        ("error", "no place named 'Xyz'"),
+    ]
+
+
+def test_the_news_guide_never_asks_for_a_fixed_number_of_items():
+    guide = agent.ANSWER_GUIDES[assistant_tools.NEWS_KIND]
+
+    assert "três" not in guide and "Terceira" not in guide
+
+
+def test_a_time_zone_that_does_not_exist_stops_the_agent_at_start(monkeypatch):
+    monkeypatch.setenv("AGENT_TIMEZONE", "America/Sao_Pualo")
+
+    with pytest.raises(agent.UnknownTimezoneError, match="America/Sao_Pualo"):
+        agent.agent_timezone()
+
+
+def test_the_worker_gives_the_models_longer_than_the_default_ten_seconds_to_load():
+    assert agent.server._initialize_process_timeout == agent.MODEL_LOADING_TIMEOUT_SECONDS > 30

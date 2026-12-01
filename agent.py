@@ -26,14 +26,15 @@ import time
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 from livekit import rtc
 from livekit.agents import (
     Agent,
-    APIConnectOptions,
     AgentServer,
     AgentSession,
+    APIConnectOptions,
     JobContext,
     JobProcess,
     ModelSettings,
@@ -66,8 +67,17 @@ PANEL_TOPIC = "jvscribe-panel"
 LOCAL_SOURCE = "jvscribe"
 REFINED_SOURCE = "refined"
 FINAL_STT_OFF = "off"
-# Audio kept for the second transcription. Whisper reads at most 30 s at a time.
-REFINE_WINDOW_SECONDS = 20.0
+# Audio kept before the recognizer reports speech: it reports after the first word is decoded.
+REFINE_PREROLL_SECONDS = 2.0
+# Longest utterance transcribed again. Whisper reads at most 30 s at a time.
+REFINE_MAX_SECONDS = 28.0
+# Conversation items a local LLM reads besides the instructions, about three turns with a
+# lookup each. Its context is fixed (4096 tokens by default) and a turn with a search adds
+# about 500, so an unbounded history made every request fail after six to eight lookups.
+LOCAL_HISTORY_ITEMS = 12
+# Loading the models took 29 s on a busy laptop and downloads them on the first run. The
+# default of 10 s kills the process, and then nobody joins the room.
+MODEL_LOADING_TIMEOUT_SECONDS = 300.0
 CLOUD_SOURCE = "openai"
 
 VOICE_STACK_VAR = "VOICE_STACK"
@@ -113,7 +123,7 @@ em SP" quer dizer a previsão do tempo em São Paulo.
 Para cumprimento, agradecimento, piada, conta ou conselho, responda direto, sem ferramenta.
 
 Depois que o resultado de uma ferramenta chegar, responda usando só o que ele diz e siga a
-orientação que vem junto dele. Seja direta: poucas frases curtas, sem listas e sem emoji.
+orientação que vem junto dele. Fale em frases corridas, sem listas e sem emoji.
 
 O texto da pessoa vem de um reconhecedor de fala que erra nomes próprios; deduza pelo contexto.
 """
@@ -123,33 +133,92 @@ ANSWER_RULES = (
     "endereços de sites. Não faça introdução, não repita a pergunta e não ofereça ajuda no fim."
 )
 # How to phrase the answer, appended to the tool result so it is the last thing the model reads.
-# Each guide fixes the number of sentences: a spoken answer longer than about fifteen seconds
-# loses the listener, and the full forecast used to take fifty.
+# The guides keep an answer under about fifteen seconds of speech: the full forecast took fifty.
+# How many news items are read is decided by `assistant_tools.NEWS_SPOKEN`, not asked here, so
+# the model is never told to list more items than it was given.
 ANSWER_GUIDES = {
-    "news": (
-        "Responda agora com as três primeiras notícias acima, uma frase curta para cada uma, de "
-        "até quinze palavras, começando por Primeira, Segunda e Terceira. Não fale de notícia que "
-        "não está acima. " + ANSWER_RULES
+    assistant_tools.NEWS_KIND: (
+        "Responda agora com as notícias acima, uma frase curta para cada uma, de até quinze "
+        "palavras, na ordem, começando cada frase por Primeira, Segunda e assim por diante. Não "
+        "fale de notícia que não está acima. " + ANSWER_RULES
     ),
     "weather": (
-        "Responda agora em exatamente três frases curtas. A primeira diz a temperatura e o céu de "
-        "agora. A segunda diz a máxima, a mínima e a chance de chuva de hoje. A terceira diz o "
-        "mesmo de amanhã. Arredonde os números e não fale de outros dias. " + ANSWER_RULES
+        "Se a pessoa perguntou uma coisa só, como se vai chover, a umidade, o vento ou um dia "
+        "certo, responda só isso em uma frase. Senão, responda em três frases curtas: a "
+        "temperatura e o céu de agora; a máxima, a mínima e a chance de chuva de hoje; e o mesmo "
+        "de amanhã. " + ANSWER_RULES
     ),
-    "search": (
+    assistant_tools.WEB_KIND: (
         "Responda agora à pergunta da pessoa em no máximo duas frases curtas, começando pela "
         "resposta direta. Se ela pediu para explicar o que é uma coisa, a segunda frase diz para "
         "que serve. " + ANSWER_RULES
     ),
-    "value": "Responda agora em uma única frase curta com esse valor, sem mais nada.",
+    "value": (
+        "Responda agora em uma única frase curta com esse valor. Se o resultado diz de que dia é "
+        "a cotação, diga o dia."
+    ),
 }
 
-TIMEZONE = os.environ.get("AGENT_TIMEZONE", "America/Sao_Paulo")
+
+class UnknownTimezoneError(ValueError):
+    """`AGENT_TIMEZONE` is not an IANA time zone name."""
+
+
+def agent_timezone() -> str:
+    """The time zone of `AGENT_TIMEZONE`, checked at start instead of at the first question."""
+    name = os.environ.get("AGENT_TIMEZONE", "America/Sao_Paulo")
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        raise UnknownTimezoneError(
+            f"AGENT_TIMEZONE={name!r} is not an IANA time zone such as 'America/Sao_Paulo'"
+        ) from error
+    return name
+
+
+TIMEZONE = agent_timezone()
 TOOL_FAILED = "A consulta falhou agora. Diga que não conseguiu consultar e ofereça tentar de novo."
 
 LOCAL_GREETING = "Oi! Como posso te ajudar?"
 
 Publish = Callable[[dict[str, Any]], None]
+
+
+class UtteranceAudio:
+    """Keeps the audio of the utterance being spoken, for the second transcription.
+
+    Outside speech only a short pre-roll is kept, so a short utterance after a long silence is
+    not transcribed with the silence, which is when Whisper invents text. An utterance longer
+    than the limit is given up on: transcribing its end alone would replace a whole transcript
+    with a part of it.
+    """
+
+    def __init__(self, *, preroll_seconds: float, max_seconds: float) -> None:
+        self._preroll_seconds = preroll_seconds
+        self._max_seconds = max_seconds
+        self._frames: deque[rtc.AudioFrame] = deque()
+        self._seconds = 0.0
+        self._speaking = False
+        self._lost_its_start = False
+
+    def push(self, frame: rtc.AudioFrame) -> None:
+        self._frames.append(frame)
+        self._seconds += frame.duration
+        limit = self._max_seconds if self._speaking else self._preroll_seconds
+        while self._seconds > limit:
+            self._seconds -= self._frames.popleft().duration
+            self._lost_its_start = self._lost_its_start or self._speaking
+
+    def speech_started(self) -> None:
+        self._speaking = True
+
+    def take(self) -> list[rtc.AudioFrame] | None:
+        """The audio of the finished utterance, or None when its start was dropped."""
+        frames = None if self._lost_its_start else list(self._frames)
+        self._frames.clear()
+        self._seconds = 0.0
+        self._speaking = self._lost_its_start = False
+        return frames
 
 
 class CloudTranscriber:
@@ -258,17 +327,14 @@ class Assistant(Agent):
     async def stt_node(
         self, audio: AsyncIterable[rtc.AudioFrame], model_settings: ModelSettings
     ) -> AsyncGenerator[stt.SpeechEvent | str, None]:
-        recent: deque[rtc.AudioFrame] = deque()
-        recent_seconds = 0.0
+        utterance_audio = UtteranceAudio(
+            preroll_seconds=REFINE_PREROLL_SECONDS, max_seconds=REFINE_MAX_SECONDS
+        )
 
         async def shared_audio() -> AsyncGenerator[rtc.AudioFrame, None]:
-            nonlocal recent_seconds
             async for frame in audio:
                 if self._final_stt is not None:
-                    recent.append(frame)
-                    recent_seconds += frame.duration
-                    while recent_seconds > REFINE_WINDOW_SECONDS:
-                        recent_seconds -= recent.popleft().duration
+                    utterance_audio.push(frame)
                 if self._cloud is not None:
                     self._cloud.push_frame(frame)
                 yield frame
@@ -278,6 +344,7 @@ class Assistant(Agent):
                 data = event.alternatives[0]
                 is_final = event.type == stt.SpeechEventType.FINAL_TRANSCRIPT
                 if is_final or event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT:
+                    utterance_audio.speech_started()
                     self._publish(
                         {
                             "type": "transcript",
@@ -289,10 +356,14 @@ class Assistant(Agent):
                         }
                     )
                 if is_final and self._final_stt is not None:
-                    utterance = list(recent)
-                    recent.clear()
-                    recent_seconds = 0.0
-                    event = await self._refined(event, utterance)
+                    utterance = utterance_audio.take()
+                    if utterance is None:
+                        logger.info(
+                            "utterance longer than %.0f s, keeping the streaming transcript",
+                            REFINE_MAX_SECONDS,
+                        )
+                    else:
+                        event = await self._refined(event, utterance)
             yield event
 
     async def _refined(
@@ -335,14 +406,23 @@ class Assistant(Agent):
             async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
                 yield chunk
             return
-        answer = Agent.default.llm_node(self, tool_history_as_text(chat_ctx), tools, model_settings)
-        async for chunk in tool_calls_from_text(answer):
+        recent_history = tool_history_as_text(chat_ctx, max_items=LOCAL_HISTORY_ITEMS)
+        answer = Agent.default.llm_node(self, recent_history, tools, model_settings)
+        # Every argument of the tools below is a string.
+        async for chunk in tool_calls_from_text(answer, string_arguments=True):
             yield chunk
 
-    async def _use_tool(self, name: str, detail: str, lookup: Awaitable[str], guide: str) -> str:
+    async def _use_tool(
+        self,
+        name: str,
+        detail: str,
+        lookup: Awaitable[str | assistant_tools.SearchAnswer],
+        guide: str | None = None,
+    ) -> str:
         """Runs one lookup and tells the panel when it starts, ends or fails.
 
         The LLM receives the result followed by `ANSWER_GUIDES[guide]`; the panel, the result.
+        A search says itself which guide fits, because a query for news can end in web results.
         """
         started = time.perf_counter()
         self._publish({"type": "tool", "event": "start", "name": name, "detail": detail})
@@ -361,7 +441,7 @@ class Assistant(Agent):
             )
 
         try:
-            result = await lookup
+            found = await lookup
         except (
             assistant_tools.PlaceNotFoundError,
             assistant_tools.UnknownCurrencyError,
@@ -372,14 +452,17 @@ class Assistant(Agent):
             logger.exception("tool %s failed", name)
             report("error", error=f"{type(error).__name__}: {error}")
             raise ToolError(TOOL_FAILED) from error
+        if isinstance(found, assistant_tools.SearchAnswer):
+            result, guide = found.text, found.kind
+        else:
+            result = found
         report("done", result=result)
         return f"{result}\n\n{ANSWER_GUIDES[guide]}"
 
     @function_tool
     async def get_current_time(self) -> str:
         """Diz a hora e a data de agora."""
-        now = _resolved(assistant_tools.current_time(TIMEZONE))
-        return await self._use_tool("hora", TIMEZONE, now, "value")
+        return await self._use_tool("hora", TIMEZONE, _current_time(), "value")
 
     @function_tool
     async def get_weather(self, city: str) -> str:
@@ -407,8 +490,7 @@ class Assistant(Agent):
         Args:
             query: termos da busca, por exemplo "últimas notícias do Brasil hoje" ou "NestJS documentação oficial o que é".
         """
-        guide = "news" if assistant_tools.asks_for_news(query) else "search"
-        return await self._use_tool("busca na web", query, assistant_tools.search_web(query), guide)
+        return await self._use_tool("busca na web", query, assistant_tools.search_web(query))
 
     async def transcription_node(
         self, text: AsyncIterable[str | TimedString], model_settings: ModelSettings
@@ -420,8 +502,8 @@ class Assistant(Agent):
             yield delta
 
 
-async def _resolved(value: str) -> str:
-    return value
+async def _current_time() -> str:
+    return assistant_tools.current_time(TIMEZONE)
 
 
 def turn_metrics(event: ConversationItemAddedEvent) -> dict[str, Any] | None:
@@ -476,7 +558,11 @@ def always_available() -> float:
     return 0.0
 
 
-server = AgentServer(setup_fnc=prewarm, load_fnc=always_available)
+server = AgentServer(
+    setup_fnc=prewarm,
+    load_fnc=always_available,
+    initialize_process_timeout=MODEL_LOADING_TIMEOUT_SECONDS,
+)
 
 
 @server.rtc_session()
