@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jvscribe · agente de voz</title>
+<style>
+  :root {
+    --bg: #03080f; --panel: rgba(8, 22, 36, .72); --line: rgba(88, 214, 255, .22);
+    --text: #d8f3ff; --muted: #6f93a8; --cyan: #4fdcff; --amber: #ffb547; --red: #ff5d6c;
+    --stt: #4fdcff; --llm: #ffb547; --tts: #6fe3a5; --tool: #b68cff; --cloud: #7aa7ff;
+    --mono: "JetBrains Mono", "Fira Code", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --sans: ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; color: var(--text); font: 14px/1.5 var(--sans); background: var(--bg);
+    background-image:
+      radial-gradient(ellipse 70% 55% at 50% 38%, rgba(30, 110, 160, .28), transparent 70%),
+      linear-gradient(rgba(88, 214, 255, .045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(88, 214, 255, .045) 1px, transparent 1px);
+    background-size: auto, 44px 44px, 44px 44px;
+    overflow-x: hidden;
+  }
+  .label { font: 500 11px/1.4 var(--mono); letter-spacing: .18em; text-transform: uppercase; color: var(--muted); }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 14px 24px; border-bottom: 1px solid var(--line);
+  }
+  .brand { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  .brand b { font: 600 15px var(--mono); letter-spacing: .22em; color: var(--cyan); text-shadow: 0 0 14px rgba(79, 220, 255, .6); }
+  .status { display: flex; align-items: center; gap: 16px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; margin-right: 8px; }
+  .dot.on { background: var(--cyan); box-shadow: 0 0 10px var(--cyan); }
+  .dot.err { background: var(--red); box-shadow: 0 0 10px var(--red); }
+
+  main {
+    display: grid; grid-template-columns: 300px minmax(0, 1fr) 300px; gap: 20px;
+    padding: 20px 24px; max-width: 1500px; margin: 0 auto; align-items: start;
+  }
+  .side { display: grid; gap: 16px; }
+  .panel {
+    position: relative; background: var(--panel); border: 1px solid var(--line); padding: 14px 16px;
+    backdrop-filter: blur(6px);
+  }
+  .panel::before, .panel::after {
+    content: ""; position: absolute; width: 12px; height: 12px; border: 2px solid var(--cyan); opacity: .9;
+  }
+  .panel::before { top: -1px; left: -1px; border-right: 0; border-bottom: 0; }
+  .panel::after { bottom: -1px; right: -1px; border-left: 0; border-top: 0; }
+  .panel h2 { margin: 0 0 12px; font: 500 11px/1.4 var(--mono); letter-spacing: .2em; text-transform: uppercase; color: var(--cyan); }
+
+  .row { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; border-top: 1px dashed rgba(88, 214, 255, .14); }
+  .row:first-of-type { border-top: 0; }
+  .row span:last-child { font: 12px var(--mono); color: var(--text); text-align: right; overflow-wrap: anywhere; }
+
+  .stage { display: flex; flex-direction: column; align-items: center; min-width: 0; }
+  #core { width: min(50vh, 100%, 460px); aspect-ratio: 1; display: block; }
+  #state { margin-top: 2px; font: 600 13px var(--mono); letter-spacing: .42em; color: var(--cyan); text-shadow: 0 0 14px currentColor; min-height: 1.5em; }
+  .captions { width: 100%; max-width: 720px; min-height: 7.5em; margin-top: 14px; text-align: center; }
+  #heard { font-size: 16px; color: var(--muted); min-height: 1.6em; }
+  #heard .tentative { opacity: .65; }
+  #said { margin-top: 8px; font-size: clamp(19px, 2.3vw, 26px); line-height: 1.35; font-weight: 500; color: #fff; text-shadow: 0 0 22px rgba(79, 220, 255, .35); }
+  .controls { display: flex; gap: 12px; margin-top: 18px; align-items: center; }
+  button {
+    font: 600 12px var(--mono); letter-spacing: .2em; text-transform: uppercase; cursor: pointer;
+    color: var(--cyan); background: rgba(79, 220, 255, .08); border: 1px solid var(--cyan);
+    padding: 12px 26px; transition: background .15s, box-shadow .15s;
+  }
+  button:hover:not(:disabled) { background: rgba(79, 220, 255, .18); box-shadow: 0 0 18px rgba(79, 220, 255, .35); }
+  button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.stop { color: var(--red); border-color: var(--red); background: rgba(255, 93, 108, .08); }
+  button.muted { color: var(--amber); border-color: var(--amber); background: rgba(255, 181, 71, .08); }
+  [hidden] { display: none !important; }
+
+  .total { display: flex; align-items: baseline; gap: 8px; }
+  .total .num { font-size: 40px; line-height: 1; color: #fff; text-shadow: 0 0 18px rgba(79, 220, 255, .5); }
+  .bars { display: grid; grid-template-columns: 1fr auto; gap: 3px 10px; margin-top: 12px; align-items: center; }
+  .bars .name { grid-column: 1 / -1; font: 11px var(--mono); color: var(--muted); margin-top: 6px; }
+  .track { height: 6px; background: rgba(88, 214, 255, .1); overflow: hidden; }
+  .fill { height: 100%; width: 0; transition: width .5s cubic-bezier(.2, .8, .2, 1); box-shadow: 0 0 10px currentColor; }
+  .bars b { font: 12px var(--mono); font-weight: 500; }
+  #spark { display: flex; align-items: flex-end; gap: 4px; height: 44px; margin-top: 14px; border-bottom: 1px solid var(--line); }
+  #spark i { flex: 1; max-width: 18px; background: var(--cyan); opacity: .55; min-height: 2px; }
+  #spark i:last-child { opacity: 1; box-shadow: 0 0 10px var(--cyan); }
+
+  #log { max-height: 200px; overflow-y: auto; display: grid; gap: 10px; font-size: 13px; }
+  #log .who { font: 10px var(--mono); letter-spacing: .18em; color: var(--muted); }
+  #log .agent .who { color: var(--cyan); }
+  .pair { padding: 8px 0; border-top: 1px dashed rgba(88, 214, 255, .14); font-size: 13px; }
+  .pair:first-child { border-top: 0; padding-top: 0; }
+  .tag { font: 10px var(--mono); letter-spacing: .16em; text-transform: uppercase; margin-top: 6px; }
+  .tag.local { color: var(--stt); } .tag.cloud { color: var(--cloud); } .tag.tool { color: var(--tool); } .tag.refined { color: var(--tts); }
+  #tools .meta { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .meta { color: var(--muted); font: 11px var(--mono); }
+  .empty { color: var(--muted); font-size: 13px; }
+
+  @media (max-width: 1080px) {
+    main { grid-template-columns: 1fr; padding: 16px; }
+    .stage { order: -1; }
+    #core { width: min(44vh, 100%, 420px); }
+  }
+  @media (prefers-reduced-motion: reduce) { .fill { transition: none; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><b>JVSCRIBE</b><span class="label" id="tagline">agente de voz em português</span></div>
+  <div class="status">
+    <span class="label"><span class="dot" id="dot"></span><span id="status">desconectado</span></span>
+    <span class="label num" id="clock">00:00</span>
+  </div>
+</header>
+<main>
+  <div class="side">
+    <section class="panel">
+      <h2>Sistema</h2>
+      <div class="row"><span class="label">Ouvir</span><span id="m-stt">aguardando</span></div>
+      <div class="row"><span class="label">Pensar</span><span id="m-llm">aguardando</span></div>
+      <div class="row"><span class="label">Falar</span><span id="m-tts">aguardando</span></div>
+      <div class="row"><span class="label">Execução</span><span id="m-run">aguardando</span></div>
+    </section>
+    <section class="panel">
+      <h2 id="pairs-title">Reconhecimento de fala</h2>
+      <div id="pairs"><div class="empty">Cada frase aparece aqui com a velocidade de decodificação.</div></div>
+    </section>
+  </div>
+
+  <div class="stage">
+    <canvas id="core" aria-hidden="true"></canvas>
+    <div id="state" role="status" aria-live="polite">EM ESPERA</div>
+    <div class="captions">
+      <div id="heard"></div>
+      <div id="said" aria-live="polite"></div>
+    </div>
+    <div class="controls">
+      <button id="mute" hidden>Silenciar</button>
+      <button id="toggle">Iniciar conversa</button>
+    </div>
+  </div>
+
+  <div class="side">
+    <section class="panel">
+      <h2>Tempo de resposta</h2>
+      <div class="total"><span class="num" id="total">0,00</span><span class="label">segundos</span></div>
+      <div class="bars" id="bars"></div>
+      <div id="spark" title="Tempo de resposta dos últimos turnos"></div>
+    </section>
+    <section class="panel">
+      <h2>Ferramentas</h2>
+      <div id="tools"><div class="empty">Hora, clima, câmbio e busca na web. Cada consulta aparece aqui.</div></div>
+    </section>
+    <section class="panel">
+      <h2>Registro</h2>
+      <div id="log"><div class="empty">A conversa aparece aqui.</div></div>
+    </section>
+  </div>
+</main>
+<script src="/vendor/livekit-client.umd.js"></script>
+<script>
+const { Room, RoomEvent, Track } = LivekitClient;
+const PANEL_TOPIC = "jvscribe-panel";
+const BAR_SCALE_SECONDS = 2.5;
+const SPARK_TURNS = 10;
+const STATE_LABELS = { idle: "EM ESPERA", initializing: "INICIANDO", listening: "OUVINDO", thinking: "PROCESSANDO", speaking: "FALANDO", tool: "CONSULTANDO" };
+const STATE_COLORS = { idle: "#3d7f99", initializing: "#3d7f99", listening: "#4fdcff", thinking: "#ffb547", speaking: "#9df1ff", tool: "#b68cff" };
+const el = (id) => document.getElementById(id);
+const seconds = (value) => (value == null ? "n/d" : value.toFixed(2).replace(".", ","));
+
+function node(tag, className, text) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text != null) element.textContent = text;
+  return element;
+}
+function clearPlaceholder(container) {
+  const placeholder = container.querySelector(":scope > .empty");
+  if (placeholder) placeholder.remove();
+}
+
+let room = null;
+let agentState = "idle";
+let cloudComparison = false;
+let lastUserMetrics = {};
+let toolSeconds = 0;
+let startedAt = null;
+// Longest gap between the two transcripts of one utterance.
+const PAIR_WINDOW_SECONDS = 8;
+const openPairs = [];
+let earlyCloud = null;
+const totals = [];
+
+/* ---------- audio levels ---------- */
+let audioContext = null;
+const analysers = { mic: null, agent: null };
+function analyserFor(mediaStreamTrack) {
+  const analyser = audioContext.createAnalyser();
+  analyser.fftSize = 256;
+  analyser.smoothingTimeConstant = 0.78;
+  audioContext.createMediaStreamSource(new MediaStream([mediaStreamTrack])).connect(analyser);
+  return analyser;
+}
+
+/* ---------- core ---------- */
+const canvas = el("core");
+const context = canvas.getContext("2d");
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const BAR_COUNT = 96;
+const spectrum = new Uint8Array(128);
+const bars = new Float32Array(BAR_COUNT);
+let level = 0;
+
+function resizeCore() {
+  const ratio = Math.min(devicePixelRatio || 1, 2);
+  const size = canvas.clientWidth;
+  canvas.width = canvas.height = Math.round(size * ratio);
+}
+addEventListener("resize", resizeCore);
+
+function ring(radius, width, alpha, color, from = 0, to = Math.PI * 2) {
+  context.beginPath();
+  context.arc(0, 0, radius, from, to);
+  context.lineWidth = width;
+  context.strokeStyle = color;
+  context.globalAlpha = alpha;
+  context.stroke();
+}
+
+function drawCore(now) {
+  const time = reducedMotion ? 0 : now / 1000;
+  const size = canvas.width;
+  const R = size / 2;
+  const unit = size / 460;
+  const color = STATE_COLORS[agentState] || STATE_COLORS.idle;
+  const live = room !== null;
+
+  const source = agentState === "speaking" ? analysers.agent : analysers.mic;
+  let target = 0;
+  if (source) {
+    source.getByteFrequencyData(spectrum);
+    let sum = 0;
+    for (let i = 0; i < BAR_COUNT; i++) {
+      // Mirrored, so the figure is symmetric: speech energy sits in the low bins.
+      const bin = 2 + Math.floor((i < BAR_COUNT / 2 ? i : BAR_COUNT - 1 - i) * 1.1);
+      const value = spectrum[bin] / 255;
+      bars[i] += (value - bars[i]) * 0.5;
+      sum += value;
+    }
+    target = sum / BAR_COUNT;
+  } else {
+    for (let i = 0; i < BAR_COUNT; i++) bars[i] *= 0.9;
+  }
+  level += (target - level) * 0.25;
+  const breath = 0.5 + 0.5 * Math.sin(time * 1.6);
+  const thinking = agentState === "thinking" || agentState === "tool";
+
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.clearRect(0, 0, size, size);
+  context.translate(R, R);
+  context.lineCap = "butt";
+
+  // Outer scale.
+  context.save();
+  context.rotate(time * 0.03);
+  context.strokeStyle = color;
+  for (let i = 0; i < 120; i++) {
+    const long = i % 5 === 0;
+    context.globalAlpha = live ? (long ? 0.55 : 0.22) : 0.14;
+    context.lineWidth = unit;
+    context.beginPath();
+    context.moveTo(R * 0.93, 0);
+    context.lineTo(R * (long ? 0.985 : 0.96), 0);
+    context.stroke();
+    context.rotate(Math.PI / 60);
+  }
+  context.restore();
+
+  // Segmented arcs, faster while the answer is being written.
+  context.save();
+  context.rotate(-time * (thinking ? 1.9 : 0.12));
+  for (let i = 0; i < 3; i++) {
+    const start = (i * Math.PI * 2) / 3;
+    ring(R * 0.86, 3 * unit, live ? 0.75 : 0.25, color, start, start + (thinking ? 0.9 : 1.55));
+  }
+  context.restore();
+  context.save();
+  context.rotate(time * (thinking ? 1.3 : 0.2));
+  for (let i = 0; i < 4; i++) {
+    const start = (i * Math.PI) / 2;
+    ring(R * 0.795, unit, live ? 0.45 : 0.18, color, start, start + 0.95);
+  }
+  context.restore();
+
+  // Spectrum around the core.
+  context.save();
+  context.rotate(-Math.PI / 2);
+  context.strokeStyle = color;
+  context.lineWidth = 2.4 * unit;
+  context.shadowColor = color;
+  context.shadowBlur = 10 * unit;
+  for (let i = 0; i < BAR_COUNT; i++) {
+    const idle = 0.02 + 0.015 * Math.sin(time * 2 + i * 0.4);
+    const value = Math.max(bars[i], live ? idle : 0.01);
+    context.globalAlpha = 0.35 + Math.min(0.65, value * 1.4);
+    context.beginPath();
+    context.moveTo(R * 0.56, 0);
+    context.lineTo(R * (0.56 + 0.02 + value * 0.2), 0);
+    context.stroke();
+    context.rotate((Math.PI * 2) / BAR_COUNT);
+  }
+  context.restore();
+
+  ring(R * 0.53, unit, live ? 0.6 : 0.25, color);
+  context.save();
+  context.setLineDash([4 * unit, 7 * unit]);
+  context.rotate(time * 0.25);
+  ring(R * 0.44, unit, live ? 0.5 : 0.2, color);
+  context.restore();
+
+  // Core.
+  const coreRadius = R * (0.25 + level * 0.14 + (live ? breath * 0.012 : 0));
+  const glow = context.createRadialGradient(0, 0, 0, 0, 0, coreRadius * 1.9);
+  glow.addColorStop(0, "#ffffff");
+  glow.addColorStop(0.18, color);
+  glow.addColorStop(0.55, color + "33");
+  glow.addColorStop(1, color + "00");
+  context.globalAlpha = live ? 0.55 + Math.min(0.45, level * 1.6) + (thinking ? breath * 0.2 : 0) : 0.22;
+  context.fillStyle = glow;
+  context.beginPath();
+  context.arc(0, 0, coreRadius * 1.9, 0, Math.PI * 2);
+  context.fill();
+  ring(coreRadius, 2 * unit, live ? 0.9 : 0.3, color);
+
+  context.globalAlpha = 1;
+  requestAnimationFrame(drawCore);
+}
+
+/* ---------- panels ---------- */
+function setState(state, detail) {
+  agentState = state;
+  el("state").textContent = (STATE_LABELS[state] || state.toUpperCase()) + (detail ? " · " + detail.toUpperCase() : "");
+  el("state").style.color = STATE_COLORS[state] || STATE_COLORS.idle;
+}
+
+function showTranscript(message) {
+  if (message.source === "jvscribe") {
+    const heard = node("span", message.final ? null : "tentative", message.text);
+    el("heard").replaceChildren(node("span", "label", "você  "), heard);
+    if (!message.final) { el("said").textContent = ""; return; }
+    clearPlaceholder(el("pairs"));
+    const pair = node("div", "pair");
+    pair.append(node("div", "tag local", "jvscribe, CPU"), node("div", null, message.text));
+    if (message.real_time_factor) {
+      const speed = (1 / message.real_time_factor).toFixed(1).replace(".", ",");
+      pair.append(node("div", "meta", `${seconds(message.audio_seconds)} s de áudio em ${seconds(message.decode_seconds)} s (${speed}x tempo real)`));
+    }
+    if (cloudComparison) {
+      const cloud = node("div");
+      cloud.append(node("div", "tag cloud", "OpenAI, nuvem"), node("div", "empty", "aguardando"));
+      pair.append(cloud);
+      while (openPairs.length && message.at - openPairs[0].at > PAIR_WINDOW_SECONDS) closeUnanswered(openPairs.shift());
+      const open = { cloud, at: message.at };
+      if (earlyCloud && message.at - earlyCloud.at <= PAIR_WINDOW_SECONDS) fillCloud(open, earlyCloud);
+      else openPairs.push(open);
+      earlyCloud = null;
+    }
+    el("pairs").prepend(pair);
+    while (el("pairs").children.length > 4) el("pairs").lastChild.remove();
+    return;
+  }
+  if (message.source === "refined") {
+    el("heard").replaceChildren(node("span", "label", "você  "), node("span", null, message.text));
+    const pair = el("pairs").firstElementChild;
+    if (!pair || pair.classList.contains("empty")) return;
+    pair.append(
+      node("div", "tag refined", `whisper ${message.model}, CPU · ${seconds(message.seconds)} s`),
+      node("div", null, message.text),
+    );
+    return;
+  }
+  // The two recognizers answer in either order, and the cloud may return nothing for an
+  // utterance. So a cloud transcript goes to the utterance closest to it in time, the open
+  // ones before that are closed, and one that arrives before its utterance waits for it.
+  let closest = -1;
+  openPairs.forEach((pair, index) => {
+    const distance = Math.abs(message.at - pair.at);
+    if (distance <= PAIR_WINDOW_SECONDS && (closest < 0 || distance < Math.abs(message.at - openPairs[closest].at))) closest = index;
+  });
+  if (closest < 0) { earlyCloud = message; return; }
+  openPairs.splice(0, closest).forEach(closeUnanswered);
+  fillCloud(openPairs.shift(), message);
+}
+
+function closeUnanswered(open) {
+  open.cloud.replaceChildren(node("div", "tag cloud", "OpenAI, nuvem"), node("div", "empty", "sem transcrição"));
+}
+
+function fillCloud(open, message) {
+  const difference = message.at - open.at;
+  open.cloud.replaceChildren(
+    node("div", "tag cloud", "OpenAI, nuvem"),
+    node("div", null, message.text),
+    node("div", "meta", `chegou ${seconds(Math.abs(difference))} s ${difference >= 0 ? "depois" : "antes"} do jvscribe`),
+  );
+}
+
+function bar(label, value, color) {
+  if (value == null) return;
+  const fill = node("div", "fill");
+  fill.style.background = fill.style.color = `var(${color})`;
+  const track = node("div", "track");
+  track.append(fill);
+  const amount = node("b", "num", seconds(value) + " s");
+  amount.style.color = `var(${color})`;
+  el("bars").append(node("div", "name", label), track, amount);
+  requestAnimationFrame(() => { fill.style.width = Math.min(100, (value / BAR_SCALE_SECONDS) * 100) + "%"; });
+}
+
+function showLatency(metrics) {
+  const total = metrics.e2e_latency;
+  if (total == null) return;
+  el("total").textContent = seconds(total);
+  el("bars").replaceChildren();
+  bar("Entender a fala", lastUserMetrics.end_of_turn_delay, "--stt");
+  if (toolSeconds) bar("Consultar ferramentas", toolSeconds, "--tool");
+  bar("Escrever a primeira frase", metrics.llm_node_ttfs ?? metrics.llm_node_ttft, "--llm");
+  bar("Gerar a voz", metrics.tts_node_ttfb, "--tts");
+  totals.push(total);
+  if (totals.length > SPARK_TURNS) totals.shift();
+  const peak = Math.max(...totals, BAR_SCALE_SECONDS);
+  el("spark").replaceChildren(...totals.map((value) => {
+    const column = node("i");
+    column.style.height = Math.max(4, (value / peak) * 100) + "%";
+    column.title = seconds(value) + " s";
+    return column;
+  }));
+}
+
+function showTurn(message) {
+  clearPlaceholder(el("log"));
+  const isUser = message.role === "user";
+  const entry = node("div", isUser ? "user" : "agent");
+  entry.append(node("div", "who", isUser ? "VOCÊ" : "AGENTE"), node("div", null, message.text));
+  el("log").prepend(entry);
+  if (isUser) { lastUserMetrics = message.metrics; toolSeconds = 0; return; }
+  el("said").textContent = message.text;
+  showLatency(message.metrics);
+}
+
+function showTool(message) {
+  if (message.event === "start") {
+    setState("tool", message.name);
+    el("said").textContent = "";
+    return;
+  }
+  setState("thinking");
+  toolSeconds += message.seconds;
+  clearPlaceholder(el("tools"));
+  const failed = message.event === "error";
+  const entry = node("div", "pair");
+  entry.append(
+    node("div", "tag tool", `${message.name} · ${seconds(message.seconds)} s`),
+    node("div", null, message.detail),
+    node("div", "meta", failed ? "falhou: " + message.error : message.result),
+  );
+  el("tools").prepend(entry);
+  while (el("tools").children.length > 4) el("tools").lastChild.remove();
+}
+
+function showModels(message) {
+  cloudComparison = message.cloud != null;
+  const local = message.stack === "local";
+  el("m-stt").textContent = message.final ? `${message.local} + whisper ${message.final}` : message.local;
+  el("m-llm").textContent = message.llm;
+  el("m-tts").textContent = message.tts;
+  el("m-run").textContent = local ? "CPU, sem chave de API" : "fala em CPU, resposta e voz na OpenAI";
+  el("tagline").textContent = local
+    ? "agente de voz em português · tudo em CPU, sem GPU e sem API"
+    : "agente de voz em português · reconhecimento de fala em CPU";
+  if (cloudComparison) el("pairs-title").textContent = "Mesmo áudio, dois reconhecedores";
+}
+
+function onData(payload, _participant, _kind, topic) {
+  if (topic !== PANEL_TOPIC) return;
+  const message = JSON.parse(new TextDecoder().decode(payload));
+  if (message.type === "transcript") showTranscript(message);
+  else if (message.type === "turn") showTurn(message);
+  else if (message.type === "models") showModels(message);
+  else if (message.type === "state") setState(message.state);
+  else if (message.type === "tool") showTool(message);
+  else if (message.type === "answer") {
+    if (message.event === "start") el("said").textContent = "";
+    else el("said").textContent += message.text;
+  } else if (message.type === "comparison_error") {
+    setStatus("comparação com a nuvem parou: " + message.error, "err");
+  }
+}
+
+/* ---------- connection ---------- */
+function setStatus(text, kind) {
+  el("status").textContent = text;
+  el("dot").className = "dot" + (kind ? " " + kind : "");
+}
+
+function setConnected(connected) {
+  setStatus(connected ? "conectado" : "desconectado", connected ? "on" : "");
+  el("toggle").textContent = connected ? "Encerrar" : "Iniciar conversa";
+  el("toggle").classList.toggle("stop", connected);
+  el("toggle").disabled = false;
+  el("mute").hidden = !connected;
+  startedAt = connected ? Date.now() : null;
+  if (!connected) {
+    room = null;
+    analysers.mic = analysers.agent = null;
+    // What belongs to the conversation that ended must not leak into the next one.
+    document.querySelectorAll("audio").forEach((audio) => audio.remove());
+    openPairs.length = totals.length = 0;
+    earlyCloud = null;
+    toolSeconds = 0;
+    lastUserMetrics = {};
+    el("mute").textContent = "Silenciar";
+    el("mute").classList.remove("muted");
+    setState("idle");
+  }
+}
+
+async function connect() {
+  const response = await fetch("/token");
+  if (!response.ok) throw new Error("token: HTTP " + response.status);
+  const { url, token } = await response.json();
+  audioContext = audioContext || new AudioContext();
+  await audioContext.resume();
+  const session = new Room();
+  session.on(RoomEvent.DataReceived, onData);
+  session.on(RoomEvent.TrackSubscribed, (track) => {
+    if (track.kind !== Track.Kind.Audio) return;
+    document.body.append(track.attach());
+    analysers.agent = analyserFor(track.mediaStreamTrack);
+  });
+  session.on(RoomEvent.Disconnected, () => setConnected(false));
+  try {
+    await session.connect(url, token);
+    await session.localParticipant.setMicrophoneEnabled(true);
+  } catch (error) {
+    // With the microphone refused the room is already joined: left open, the agent would go
+    // on speaking to a panel that says it failed, and the next click would open a second room.
+    await session.disconnect();
+    throw error;
+  }
+  const microphone = session.localParticipant.getTrackPublication(Track.Source.Microphone);
+  if (microphone && microphone.track) analysers.mic = analyserFor(microphone.track.mediaStreamTrack);
+  room = session;
+  setConnected(true);
+  setState("listening");
+}
+
+el("toggle").addEventListener("click", async () => {
+  el("toggle").disabled = true;
+  if (room) { await room.disconnect(); return; }
+  setStatus("conectando");
+  try { await connect(); }
+  catch (error) { setConnected(false); setStatus("falhou: " + error.message, "err"); }
+});
+
+el("mute").addEventListener("click", async () => {
+  if (!room) return;
+  const enable = !room.localParticipant.isMicrophoneEnabled;
+  await room.localParticipant.setMicrophoneEnabled(enable);
+  el("mute").textContent = enable ? "Silenciar" : "Reativar microfone";
+  el("mute").classList.toggle("muted", !enable);
+});
+
+setInterval(() => {
+  const elapsed = startedAt ? Math.floor((Date.now() - startedAt) / 1000) : 0;
+  el("clock").textContent = String(Math.floor(elapsed / 60)).padStart(2, "0") + ":" + String(elapsed % 60).padStart(2, "0");
+}, 500);
+
+resizeCore();
+requestAnimationFrame(drawCore);
+</script>
+</body>
+</html>
