@@ -8,9 +8,10 @@ import time
 from dataclasses import dataclass
 
 import numpy as np
-from livekit import rtc
 from livekit.agents import APIConnectOptions, stt, utils
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
+
+from livekit_pcm import buffer_to_float32, frame_to_float32
 
 from .engine import SAMPLE_RATE, JvscribeEngine, load_engine
 
@@ -33,19 +34,12 @@ class DecodeStats:
         return self.decode_seconds / self.audio_seconds if self.audio_seconds else 0.0
 
 
-def frame_to_float32(frame: rtc.AudioFrame) -> np.ndarray:
-    """Converts a 16-bit PCM frame to mono float32 in [-1, 1]."""
-    samples = np.frombuffer(frame.data, dtype=np.int16).astype(np.float32) / 32768.0
-    if frame.num_channels > 1:
-        samples = samples.reshape(-1, frame.num_channels).mean(axis=1)
-    return samples
-
-
 class JvscribeSTT(stt.STT):
     """Streaming Brazilian Portuguese speech-to-text on CPU, with no network call.
 
-    A segment is finalized when the stream is flushed. Inside an `AgentSession` the
-    framework flushes at the VAD end of speech, so the session needs a VAD.
+    A segment is finalized when the stream is flushed. Inside an `AgentSession` the framework
+    flushes at the VAD end of speech. Without a flush, a segment is finalized once no new word
+    has been recognized for `idle_reset_seconds`.
     """
 
     def __init__(
@@ -66,8 +60,11 @@ class JvscribeSTT(stt.STT):
                 from the Hugging Face repository `paulohenriquevn/jvscribe`.
             threads: ONNX Runtime threads. Defaults to what jvscribe derives from the CPU.
             hop_seconds: audio accumulated between two decodes.
-            idle_reset_seconds: with no word recognized for this long, the decoder restarts
-                so that silence does not grow the decoding window.
+            idle_reset_seconds: with no new word for this long, a segment with no words restarts
+                the decoder, so that silence does not grow the decoding window, and a segment
+                with words is finalized as if flushed. Without that, a word recognized in audio
+                the VAD did not take for speech stayed in the segment, which grew with every
+                hop and prefixed the next utterance.
             idle_context_seconds: audio kept across an idle restart, so a word that starts
                 at the boundary is not cut.
         """
@@ -108,11 +105,7 @@ class JvscribeSTT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions,
     ) -> stt.SpeechEvent:
-        frame = rtc.combine_audio_frames(buffer)
-        if frame.sample_rate != SAMPLE_RATE:
-            resampler = rtc.AudioResampler(frame.sample_rate, SAMPLE_RATE)
-            frame = rtc.combine_audio_frames([*resampler.push(frame), *resampler.flush()])
-        text = await asyncio.to_thread(self._engine.transcribe, frame_to_float32(frame))
+        text = await asyncio.to_thread(self._engine.transcribe, buffer_to_float32(buffer))
         return stt.SpeechEvent(
             type=stt.SpeechEventType.FINAL_TRANSCRIPT,
             alternatives=[stt.SpeechData(language=LANGUAGE, text=text)],
@@ -140,6 +133,8 @@ class JvscribeStream(stt.RecognizeStream):
         self._final_words: list[str] = []
         self._tentative_words: list[str] = []
         self._speaking = False
+        self._last_text = ""
+        self._unchanged_seconds = 0.0
         self._audio_seconds = 0.0
         self._decode_seconds = 0.0
         self._decode_calls = 0
@@ -176,13 +171,19 @@ class JvscribeStream(stt.RecognizeStream):
             if len(self._pending) < self._hop_samples:
                 continue
 
+            decoded_seconds = len(self._pending) / SAMPLE_RATE
             await self._decode_pending()
             text = self._text()
-            if text:
+            if text and text != self._last_text:
+                self._last_text, self._unchanged_seconds = text, 0.0
                 if not self._speaking:
                     self._speaking = True
                     self._emit(stt.SpeechEventType.START_OF_SPEECH)
                 self._emit(stt.SpeechEventType.INTERIM_TRANSCRIPT, text)
+            elif text:
+                self._unchanged_seconds += decoded_seconds
+                if self._unchanged_seconds >= self._jvscribe._idle_reset_seconds:
+                    await self._finalize_segment()
             elif len(self._decoder.buf) > self._jvscribe._idle_reset_seconds * SAMPLE_RATE:
                 context = int(self._jvscribe._idle_context_seconds * SAMPLE_RATE)
                 self._reset_segment(carry=self._decoder.buf[-context:].copy())

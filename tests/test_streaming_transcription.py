@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import re
 import unicodedata
 
@@ -159,3 +160,43 @@ async def test_recognize_transcribes_a_whole_buffer(
     event = await jvscribe_stt.recognize(to_frames(utterance_samples))
 
     assert EXPECTED_PHRASE in " ".join(normalize(event.alternatives[0].text))
+
+
+async def test_speech_followed_by_silence_is_finalized_without_a_flush(
+    jvscribe_stt, utterance_samples
+):
+    stream = jvscribe_stt.stream()
+    silence = np.zeros(16000 * 5, dtype=np.float32)
+    for frame in to_frames(np.concatenate([utterance_samples, silence])):
+        stream.push_frame(frame)
+
+    async def first_final() -> stt.SpeechEvent:
+        async for event in stream:
+            if event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                return event
+        raise AssertionError("the stream ended with no final transcript")
+
+    final = await asyncio.wait_for(first_final(), timeout=60)
+    stream.end_input()
+    later_finals = [
+        e for e in await collect(stream) if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+    ]
+
+    assert EXPECTED_PHRASE in " ".join(normalize(final.alternatives[0].text))
+    assert later_finals == []
+
+
+async def test_an_interim_transcript_is_sent_only_when_its_text_changes(
+    jvscribe_stt, utterance_samples
+):
+    stream = jvscribe_stt.stream()
+    for frame in to_frames(utterance_samples):
+        stream.push_frame(frame)
+    stream.end_input()
+    interims = [
+        e.alternatives[0].text
+        for e in await collect(stream)
+        if e.type == stt.SpeechEventType.INTERIM_TRANSCRIPT
+    ]
+
+    assert all(text != previous for previous, text in itertools.pairwise(interims))

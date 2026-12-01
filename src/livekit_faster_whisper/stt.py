@@ -6,11 +6,11 @@ import asyncio
 
 import numpy as np
 from faster_whisper import WhisperModel
-from livekit import rtc
 from livekit.agents import APIConnectOptions, stt, utils
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 
-SAMPLE_RATE = 16000
+from livekit_pcm import buffer_to_float32
+
 PROVIDER = "faster-whisper"
 
 
@@ -74,13 +74,7 @@ class FasterWhisperSTT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions,
     ) -> stt.SpeechEvent:
-        frame = rtc.combine_audio_frames(buffer)
-        if frame.sample_rate != SAMPLE_RATE:
-            resampler = rtc.AudioResampler(frame.sample_rate, SAMPLE_RATE)
-            frame = rtc.combine_audio_frames([*resampler.push(frame), *resampler.flush()])
-        samples = np.frombuffer(frame.data, dtype=np.int16).astype(np.float32) / 32768.0
-        if frame.num_channels > 1:
-            samples = samples.reshape(-1, frame.num_channels).mean(axis=1)
+        samples = buffer_to_float32(buffer)
         chosen = language if isinstance(language, str) else self._language
         text = await asyncio.to_thread(self.transcribe, samples, chosen)
         return stt.SpeechEvent(
