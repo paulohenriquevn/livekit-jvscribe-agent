@@ -172,7 +172,8 @@ a WER of 15.99% on FLEURS pt_br `test[0:100]` (2,552 words, greedy CTC).
   arrives. Asking for the same search again while it runs starts no second one. A faster search
   is answered directly. In one conversation on the `openai` stack with the search always in the
   background, the agent said "Estou buscando as últimas notícias de tecnologia, já volto com a
-  resposta" and then started the news; the search itself had taken 1.15 s, which is why the
+  resposta" and started the first news item about 16 s after the end of the question; the
+  search itself had taken 1.15 s, which is why the
   2.5 s wait exists. With the wait, the same question was answered directly 4.2 s after it
   ended. Not checked yet: a search slow enough to go to the background in a real conversation,
   and the `local` stack.
