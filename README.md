@@ -5,6 +5,13 @@ The speech-to-text is [jvscribe](https://github.com/paulohenriquevn/jvscribe), a
 Zipformer-CTC model for pt-BR, wrapped as a LiveKit Agents STT plugin. The user's audio is not sent
 to a cloud STT for the conversation.
 
+https://github.com/user-attachments/assets/c243817b-eb9d-4232-91aa-9934d72b88a0
+
+The video is a 71 s recording of the web panel on the `openai` stack, with the agent on a server.
+The three questions (the time, the weather, the dollar) were synthesized with Piper and fed in
+place of the microphone, so the voice asking is not a person. The pauses are not cut: the agent
+started each answer 4.0 to 7.6 s after the end of the question.
+
 A web panel shows, for every turn:
 
 - the jvscribe transcript as it forms, and how fast the CPU decoded it;
