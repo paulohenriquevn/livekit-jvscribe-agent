@@ -113,32 +113,35 @@ em SP" quer dizer a previsão do tempo em São Paulo.
 Para cumprimento, agradecimento, piada, conta ou conselho, responda direto, sem ferramenta.
 
 Depois que o resultado de uma ferramenta chegar, responda usando só o que ele diz e siga a
-orientação que vem junto dele. Fale em frases corridas, sem listas e sem emoji.
+orientação que vem junto dele. Seja direta: poucas frases curtas, sem listas e sem emoji.
 
 O texto da pessoa vem de um reconhecedor de fala que erra nomes próprios; deduza pelo contexto.
 """
 
 ANSWER_RULES = (
-    "Use só o que está acima, sem inventar. Fale em frases corridas, sem símbolos e sem endereços "
-    "de sites. Termine com uma frase curta oferecendo o próximo passo."
+    "Use só o que está acima, sem inventar. Fale em frases curtas e corridas, sem símbolos e sem "
+    "endereços de sites. Não faça introdução, não repita a pergunta e não ofereça ajuda no fim."
 )
 # How to phrase the answer, appended to the tool result so it is the last thing the model reads.
+# Each guide fixes the number of sentences: a spoken answer longer than about fifteen seconds
+# loses the listener, and the full forecast used to take fifty.
 ANSWER_GUIDES = {
     "news": (
-        "Responda agora com um resumo de todas as notícias acima, uma frase para cada notícia, na "
-        "ordem, começando cada frase por Primeira, Segunda, Terceira e assim por diante. Não "
-        "fale de notícia que não está acima. " + ANSWER_RULES
+        "Responda agora com as três primeiras notícias acima, uma frase curta para cada uma, de "
+        "até quinze palavras, começando por Primeira, Segunda e Terceira. Não fale de notícia que "
+        "não está acima. " + ANSWER_RULES
     ),
     "weather": (
-        "Responda agora com a previsão completa: como está agora, depois hoje, amanhã e depois de "
-        "amanhã, com máxima, mínima e chance de chuva. " + ANSWER_RULES
+        "Responda agora em exatamente três frases curtas. A primeira diz a temperatura e o céu de "
+        "agora. A segunda diz a máxima, a mínima e a chance de chuva de hoje. A terceira diz o "
+        "mesmo de amanhã. Arredonde os números e não fale de outros dias. " + ANSWER_RULES
     ),
     "search": (
-        "Responda agora à pergunta da pessoa, começando pela resposta direta em uma frase. Se ela "
-        "pediu para explicar o que é uma coisa, continue dizendo para que serve e quando usar, em "
-        "mais três ou quatro frases. " + ANSWER_RULES
+        "Responda agora à pergunta da pessoa em no máximo duas frases curtas, começando pela "
+        "resposta direta. Se ela pediu para explicar o que é uma coisa, a segunda frase diz para "
+        "que serve. " + ANSWER_RULES
     ),
-    "value": "Responda agora em uma frase com esse valor.",
+    "value": "Responda agora em uma única frase curta com esse valor, sem mais nada.",
 }
 
 TIMEZONE = os.environ.get("AGENT_TIMEZONE", "America/Sao_Paulo")
@@ -511,7 +514,9 @@ async def entrypoint(ctx: JobContext) -> None:
     else:
         llm_model = os.environ.get("OPENAI_LLM_MODEL", "gpt-4.1-mini")
         answer_llm = openai.LLM(model=llm_model)
-        speech = openai.TTS(instructions="Fale em português do Brasil, em tom natural de conversa.")
+        speech = openai.TTS(
+            instructions="Fale em português do Brasil, em tom natural de conversa e ritmo ágil."
+        )
         cloud_model = os.environ.get("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe")
         cloud = CloudTranscriber(
             cloud_stt=openai.STT(model=cloud_model, language="pt", use_realtime=False),

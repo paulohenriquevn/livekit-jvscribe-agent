@@ -158,3 +158,14 @@ async def test_a_state_abbreviation_alone_means_the_state_capital(monkeypatch):
     _, place = await names_asked_for(monkeypatch, "SP")
 
     assert (place["name"], place["admin1"]) == ("São Paulo", "São Paulo")
+
+
+def test_news_drops_results_whose_snippet_is_a_cookie_notice():
+    results = [
+        {"title": "Tecnologia", "source": "Portal", "body": "Cookies técnicos: são usados para..."},
+        {"title": "Robô vence torneio", "source": "Portal", "body": "A equipe ganhou em São Paulo."},
+    ]
+
+    assert assistant_tools.describe_news(results) == (
+        "Notícia 1 (Portal): Robô vence torneio. A equipe ganhou em São Paulo."
+    )

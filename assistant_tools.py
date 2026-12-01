@@ -227,6 +227,8 @@ def asks_for_news(query: str) -> bool:
 
 
 def describe_news(results: list[dict[str, str]]) -> str:
+    # Some news pages are indexed with their cookie notice as the snippet, which says nothing.
+    results = [result for result in results if "cookie" not in (result.get("body") or "").lower()]
     if not results:
         return "A busca não trouxe resultados."
     return "\n".join(
