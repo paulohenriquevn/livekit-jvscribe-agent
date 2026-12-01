@@ -185,3 +185,9 @@ a WER of 15.99% on FLEURS pt_br `test[0:100]` (2,552 words, greedy CTC).
 - The comparison shows one cloud model on your own voice. It is not a benchmark.
 - The 40x real-time figure on the jvscribe model card is a one-pass decode. Streaming re-decodes a
   sliding window, so the speed the panel shows is lower.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE). One dependency has other terms: `piper-tts`, which the
+`local` stack uses to speak, is GPL-3.0-or-later. Its terms apply to whoever distributes this
+project together with it.

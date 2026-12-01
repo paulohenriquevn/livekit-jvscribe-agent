@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-01
+
 ### Added
 - `JvscribeSTT`, a LiveKit Agents speech-to-text plugin that runs jvscribe on the local CPU, with interim transcripts sent when the text changes and a final transcript on flush or after three seconds with no new word (#1)
 - Voice agent in Brazilian Portuguese that answers from the jvscribe transcript and sends the same audio to OpenAI STT for a side-by-side comparison (#1)
