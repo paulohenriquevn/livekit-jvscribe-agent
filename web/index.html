@@ -188,7 +188,10 @@ let cloudComparison = false;
 let lastUserMetrics = {};
 let toolSeconds = 0;
 let startedAt = null;
+// Longest gap between the two transcripts of one utterance.
+const PAIR_WINDOW_SECONDS = 8;
 const openPairs = [];
+let earlyCloud = null;
 const totals = [];
 
 /* ---------- audio levels ---------- */
@@ -359,7 +362,11 @@ function showTranscript(message) {
       const cloud = node("div");
       cloud.append(node("div", "tag cloud", "OpenAI, nuvem"), node("div", "empty", "aguardando"));
       pair.append(cloud);
-      openPairs.push({ cloud, at: message.at });
+      while (openPairs.length && message.at - openPairs[0].at > PAIR_WINDOW_SECONDS) closeUnanswered(openPairs.shift());
+      const open = { cloud, at: message.at };
+      if (earlyCloud && message.at - earlyCloud.at <= PAIR_WINDOW_SECONDS) fillCloud(open, earlyCloud);
+      else openPairs.push(open);
+      earlyCloud = null;
     }
     el("pairs").prepend(pair);
     while (el("pairs").children.length > 4) el("pairs").lastChild.remove();
@@ -375,8 +382,24 @@ function showTranscript(message) {
     );
     return;
   }
-  const open = openPairs.shift();
-  if (!open) return;
+  // The two recognizers answer in either order, and the cloud may return nothing for an
+  // utterance. So a cloud transcript goes to the utterance closest to it in time, the open
+  // ones before that are closed, and one that arrives before its utterance waits for it.
+  let closest = -1;
+  openPairs.forEach((pair, index) => {
+    const distance = Math.abs(message.at - pair.at);
+    if (distance <= PAIR_WINDOW_SECONDS && (closest < 0 || distance < Math.abs(message.at - openPairs[closest].at))) closest = index;
+  });
+  if (closest < 0) { earlyCloud = message; return; }
+  openPairs.splice(0, closest).forEach(closeUnanswered);
+  fillCloud(openPairs.shift(), message);
+}
+
+function closeUnanswered(open) {
+  open.cloud.replaceChildren(node("div", "tag cloud", "OpenAI, nuvem"), node("div", "empty", "sem transcrição"));
+}
+
+function fillCloud(open, message) {
   const difference = message.at - open.at;
   open.cloud.replaceChildren(
     node("div", "tag cloud", "OpenAI, nuvem"),
@@ -493,6 +516,14 @@ function setConnected(connected) {
   if (!connected) {
     room = null;
     analysers.mic = analysers.agent = null;
+    // What belongs to the conversation that ended must not leak into the next one.
+    document.querySelectorAll("audio").forEach((audio) => audio.remove());
+    openPairs.length = totals.length = 0;
+    earlyCloud = null;
+    toolSeconds = 0;
+    lastUserMetrics = {};
+    el("mute").textContent = "Silenciar";
+    el("mute").classList.remove("muted");
     setState("idle");
   }
 }
@@ -511,8 +542,15 @@ async function connect() {
     analysers.agent = analyserFor(track.mediaStreamTrack);
   });
   session.on(RoomEvent.Disconnected, () => setConnected(false));
-  await session.connect(url, token);
-  await session.localParticipant.setMicrophoneEnabled(true);
+  try {
+    await session.connect(url, token);
+    await session.localParticipant.setMicrophoneEnabled(true);
+  } catch (error) {
+    // With the microphone refused the room is already joined: left open, the agent would go
+    // on speaking to a panel that says it failed, and the next click would open a second room.
+    await session.disconnect();
+    throw error;
+  }
   const microphone = session.localParticipant.getTrackPublication(Track.Source.Microphone);
   if (microphone && microphone.track) analysers.mic = analyserFor(microphone.track.mediaStreamTrack);
   room = session;

@@ -10,8 +10,18 @@ set -a
 set +a
 trap 'kill 0' EXIT
 
-"$ROOT/.bin/livekit-server" --dev &
-if [ "${VOICE_STACK:-openai}" = "local" ]; then
+# scripts/setup.sh downloads the server into .bin/; where it has no prebuilt binary it asks for
+# one on PATH.
+livekit_server="$ROOT/.bin/livekit-server"
+[ -x "$livekit_server" ] || livekit_server="$(command -v livekit-server || true)"
+if [ -z "$livekit_server" ]; then
+  echo "livekit-server not found in .bin/ or on PATH. Run scripts/setup.sh first." >&2
+  exit 1
+fi
+
+"$livekit_server" --dev &
+# With LOCAL_LLM_BASE_URL set, the agent talks to that server and none is started here.
+if [ "${VOICE_STACK:-openai}" = "local" ] && [ -z "${LOCAL_LLM_BASE_URL:-}" ]; then
   # The model is resolved to a file first: given a repository, the server lists it online on
   # every start and exits when Hugging Face does not answer, even with the model on disk.
   model_path="$(uv run python -c 'import sys

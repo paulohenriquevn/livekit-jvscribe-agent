@@ -42,7 +42,7 @@ $EDITOR .env              # set OPENAI_API_KEY
 scripts/run.sh            # LiveKit server, agent and panel
 ```
 
-Open <http://127.0.0.1:8080>, click **Conversar** and speak Portuguese. The first run downloads the
+Open <http://127.0.0.1:8080>, click **Iniciar conversa** and speak Portuguese. The first run downloads the
 model (71 MB) from the Hugging Face repository `paulohenriquevn/jvscribe`.
 
 To run with no key, set `VOICE_STACK=local` in `.env` instead of the OpenAI key. `scripts/run.sh`
@@ -91,9 +91,9 @@ sentences.
 
 On an Intel Core i7-1355U laptop, 2026-11-30, LiveKit Agents 1.9.0 and livekit-server 1.13.11:
 
-- `uv run pytest` passes 54 tests. Eight of them run the real model on a FLEURS pt_br utterance
-  through the LiveKit streaming interface, including 48 kHz input and silence, and three
-  synthesize speech with the real Piper voice.
+- `uv run pytest` passes 81 tests. Ten of them run the real model on a FLEURS pt_br utterance
+  through the LiveKit streaming interface, including 48 kHz input, silence and speech that is
+  never flushed, and three synthesize speech with the real Piper voice.
 - The same utterance played into a room reached the panel as interim and final jvscribe
   transcripts, with the turn metrics LiveKit computes, and the agent answered through the OpenAI
   LLM and TTS.
@@ -104,6 +104,12 @@ On an Intel Core i7-1355U laptop, 2026-11-30, LiveKit Agents 1.9.0 and livekit-s
   also changed "a largada" to "alargada" and, in one of the runs, "logo" to "longo".
 - With a rejected OpenAI key the conversation stops at the LLM, and the panel shows the error for
   the cloud comparison.
+- In the browser panel, with the agent on the VPS described below and the `openai` stack, four
+  questions synthesized with Piper were fed in place of the microphone ("que horas são", "tempo
+  em Bom Sucesso, Minas Gerais", "quanto está o dólar hoje", "notícias de tecnologia"). In the
+  take that was kept, the agent called the right tool for each and started speaking 4.0 to 7.6 s
+  after the end of the question. In two of five takes jvscribe misheard a question ("que oda
+  são", and "do ara" for the single word "dólar").
 - Not checked yet: a conversation with a live microphone in a browser.
 
 The `local` stack, on 8 vCPUs of an AMD EPYC 9355P VPS that was also running other workloads,
@@ -137,7 +143,9 @@ The `local` stack, on 8 vCPUs of an AMD EPYC 9355P VPS that was also running oth
   time tool started after 4.6 s instead of 3.7 to 3.9 s. In that run the demo passed the 7.5 GB
   memory limit it was given and was stopped, so the option is off by default.
 - Not checked yet: the `local` stack on a laptop CPU, and a conversation with the network cable
-  unplugged.
+  unplugged. The figures above were also not measured again after the answers were shortened,
+  the conversation history was capped and the tool-call reader started accepting a call written
+  after a sentence; the instructions that decide which tool to call are the measured text.
 
 The accuracy of the model is measured in the jvscribe repository, not here. Its model card reports
 a WER of 15.99% on FLEURS pt_br `test[0:100]` (2,552 words, greedy CTC).
@@ -154,7 +162,13 @@ a WER of 15.99% on FLEURS pt_br `test[0:100]` (2,552 words, greedy CTC).
   answer can be wrong or out of date. Asking it to search ("pesquisa na web...") avoids that.
 - `llama-cpp-python` does not parse Gemma's tool calls, so `gemma_tool_text.py` reads them from the
   answer text. Another local model needs its own reader or a server that returns OpenAI tool calls.
-- The web search has no official source. News come from the `ddgs` news search, web results from
+- The local LLM reads the instructions and the last twelve items of the conversation, about three
+  turns with a lookup each, because its context is fixed. It forgets what was said before that.
+- A city said with a Brazilian state abbreviation is looked up in Brazil only, and when no city
+  of that name is in that state the agent says it did not find it. Without the abbreviation, the
+  most populous place of that name is used, which can be in another country.
+- The web search has no official source. At most three news items are read out, and a result
+  whose snippet is a cookie notice is dropped. News come from the `ddgs` news search, web results from
   the Yahoo and Bing engines of `ddgs`, which answer an unofficial client, and the Wikipedia API
   is the last resort. From the test server each engine alone returned nothing for one query in
   four; with the three in a row, eight of eight test queries got results in 0.7 to 5.9 s.

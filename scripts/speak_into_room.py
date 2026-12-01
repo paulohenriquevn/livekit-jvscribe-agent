@@ -36,8 +36,11 @@ async def main() -> None:
         raise SystemExit(f"{args.wav}: expected 16 kHz mono, got {sample_rate} Hz, {samples.ndim} dim")
     pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16)
 
-    with urllib.request.urlopen(f"{args.panel}/token") as response:
-        access = json.load(response)
+    def fetch_access() -> dict[str, str]:
+        with urllib.request.urlopen(f"{args.panel}/token") as response:
+            return json.load(response)
+
+    access = await asyncio.to_thread(fetch_access)
 
     room = rtc.Room()
 
